@@ -36,10 +36,17 @@ final class KeyEventMapperTests: XCTestCase {
     }
 
     func testCommandCombinationsAreNeverOurs() {
-        // D10: the single rule that must have no exception.
+        // D10: the one exception is ⌘⇧⌫, and InputSession hands it back unless composing.
         XCTAssertNil(KeyEventMapper.map(press(0x08, "c", [.command])))
         XCTAssertNil(KeyEventMapper.map(press(0x24, nil, [.command])))
         XCTAssertNil(KeyEventMapper.map(press(0x7B, nil, [.command, .shift])))
+        XCTAssertNil(KeyEventMapper.map(press(0x33, nil, [.command])))
+        XCTAssertNil(KeyEventMapper.map(press(0x33, nil, [.command, .shift, .option])))
+    }
+
+    func testCommandShiftDeleteMapsToTheRemoveKey() {
+        let key = KeyEventMapper.map(press(0x33, nil, [.command, .shift]))
+        XCTAssertEqual(key, RimeKey(keysym: 0xFF08, mask: 1 | 1 << 26))
     }
 
     func testUnmappedKeysAreLeftAlone() {

@@ -99,7 +99,8 @@ private struct CandidatePanelRootView: View {
                           page: state.page,
                           justAppeared: justAppeared,
                           scheme: scheme,
-                          maxWidth: maxWidth)
+                          maxWidth: maxWidth,
+                          removal: state.removal)
         case let .english(prefix, suggestions, highlightedIndex, justAppeared, scheme):
             EnglishCompletionView(prefix: prefix,
                                   suggestions: suggestions,

@@ -10,6 +10,7 @@ enum KeyEventMapper {
         static let lock: Int32 = 1 << 1
         static let control: Int32 = 1 << 2
         static let alt: Int32 = 1 << 3
+        static let command: Int32 = 1 << 26  // librime's kSuperMask
     }
 
     /// X11 keysyms for the non-printable keys HAL cares about.
@@ -42,8 +43,14 @@ enum KeyEventMapper {
     }
 
     static func map(_ event: KeyEvent) -> RimeKey? {
-        // D10: a Command combination is never ours, whatever else it looks like.
-        guard !event.modifiers.contains(.command) else { return nil }
+        // D10: a Command combination is never ours, except ⌘⇧⌫, which removes the highlighted
+        // candidate (D29). InputSession hands that one back too unless it is composing.
+        if event.modifiers.contains(.command) {
+            guard event.keyCode == VirtualKey.delete, event.modifiers == [.command, .shift] else {
+                return nil
+            }
+            return RimeKey(keysym: Keysym.backSpace, mask: Mask.shift | Mask.command)
+        }
         guard let keysym = keysym(for: event) else { return nil }
         return RimeKey(keysym: keysym, mask: mask(for: event.modifiers))
     }

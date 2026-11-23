@@ -4,7 +4,7 @@ import Foundation
 /// page, and the patch writer hands the multi-character ones to librime as
 /// `translator/dictionary_exclude` so they stay out of sentences too.
 ///
-/// Unlike Settings.json this file has two writers: the input method adds a word on Shift+⌫
+/// Unlike Settings.json this file has two writers: the input method adds a word on ⌘⇧⌫
 /// and the control center restores one. Both re-read the file right before writing, so
 /// neither drops the other's change.
 enum RemovedWords {

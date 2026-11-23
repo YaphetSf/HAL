@@ -25,7 +25,7 @@ extension CandidateSlot {
     }
 }
 
-/// The words the user removed with Shift+⌫ (D29) never reach the page. A page made only of
+/// The words the user removed with ⌘⇧⌫ (D29) never reach the page. A page made only of
 /// removed words stays as it is: an empty row would leave space nothing to commit.
 struct RemovedWordsProcessor: CandidateProcessor {
     let words: Set<String>

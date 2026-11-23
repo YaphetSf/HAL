@@ -10,9 +10,10 @@ final class InputSession {
     /// selection keys land on the displayed candidate rather than librime's own index, and
     /// so does the highlight — a literal slot has no librime index for the highlight to sit on.
     private var display: Display?
-    /// The last page librime produced, before any rearranging; Shift+⌫ reads the candidate
-    /// it removes from here.
+    /// The last page librime produced, before any rearranging; ⌘⇧⌫ reads the candidate it
+    /// removes from here.
     private var enginePage = EngineState.idle
+    private var removals = 0
 
     /// X11 keysyms InputSession acts on itself. KeyEventMapper sends previous/next candidate
     /// for the physical Left/Right keys, the axis HAL's horizontal candidate row moves along.
@@ -27,6 +28,9 @@ final class InputSession {
     }
 
     private static let shiftMask: Int32 = 1 << 0
+    private static let commandMask: Int32 = 1 << 26
+    /// ⌘⇧⌫, the only Command key KeyEventMapper lets through (D10, D29).
+    private static let removeKey = RimeKey(keysym: Keysym.backSpace, mask: shiftMask | commandMask)
 
     private struct Display {
         var slots: [CandidateSlot]
@@ -48,9 +52,16 @@ final class InputSession {
     /// Returns the state to render, or nil when the engine passed on the key and the host
     /// app should get it instead.
     func handle(_ key: RimeKey) -> EngineState? {
-        // Idle Shift+⌫ still reaches librime, which reads it as "forget the last commit".
+        if key.mask & Self.commandMask != 0 {
+            // Idle, ⌘⇧⌫ is the host app's (D10). Composing, it never leaks to the host.
+            return key == Self.removeKey && isComposing ? deleteHighlighted() : nil
+        }
+        var key = key
+        // librime has no Shift+BackSpace binding, and a Shift still held is no reason to
+        // leave the host app editing the marked text. Idle Shift+⌫ still reaches librime,
+        // which reads it as "forget the last commit".
         if isComposing, key.keysym == Keysym.backSpace, key.mask == Self.shiftMask {
-            return deleteHighlighted()
+            key.mask = 0
         }
         if let state = handledByDisplay(key) { return state }
         guard let state = engine.process(keysym: key.keysym, modifiers: key.mask) else {
@@ -136,23 +147,29 @@ final class InputSession {
         }
     }
 
-    /// Shift+⌫ takes the highlighted candidate out for good (D29): it joins the removed
-    /// words, which hides it from this page on, and librime forgets it as a learned word. A
-    /// literal slot is the user's own weight rule and stays.
-    private func deleteHighlighted() -> EngineState? {
+    /// ⌘⇧⌫ takes the highlighted candidate out for good (D29): it joins the removed words,
+    /// which hides it from this page on, and librime forgets it as a learned word. A literal
+    /// slot is the user's own weight rule and stays.
+    private func deleteHighlighted() -> EngineState {
+        let shown = display?.state ?? enginePage
         let index: Int
         if let display {
             guard case .engine(let engineIndex) = display.slots[display.highlightedIndex] else {
-                return display.state
+                return shown
             }
             index = engineIndex
         } else {
             index = enginePage.highlightedIndex
         }
-        guard enginePage.candidates.indices.contains(index) else { return nil }
+        guard enginePage.candidates.indices.contains(index) else { return shown }
         removeWord(enginePage.candidates[index].text)
-        guard let state = engine.deleteCandidate(onPageIndex: index) else { return nil }
-        return rearranged(state)
+        var state = rearranged(engine.deleteCandidate(onPageIndex: index) ?? enginePage)
+        removals += 1
+        // Only on the state handed out now: highlight moves replay `display.state` and must
+        // not replay the animation.
+        state.removal = CandidateRemoval(candidates: shown.candidates, page: shown.page,
+                                         index: shown.highlightedIndex, serial: removals)
+        return state
     }
 
     private func rearranged(_ original: EngineState) -> EngineState {

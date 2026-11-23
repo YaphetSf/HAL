@@ -264,9 +264,9 @@ final class RimeEngineTests: XCTestCase {
         engine.clear()
     }
 
-    /// D29: Shift+⌫ on a word that only the dictionary knows takes it off the page at once
+    /// D29: ⌘⇧⌫ on a word that only the dictionary knows takes it off the page at once
     /// and keeps it off the next composition.
-    func testShiftBackSpaceRemovesADictionaryWord() throws {
+    func testRemoveKeyRemovesADictionaryWord() throws {
         var removed: [String] = []
         let session = InputSession(engine: RimeEngine(),
                                    settings: { UserSettings(spellerRules: [], asciiPhrases: []) },
@@ -281,7 +281,8 @@ final class RimeEngineTests: XCTestCase {
         }
 
         let first = try XCTUnwrap(try type("wsmw").first)
-        let afterRemoval = try XCTUnwrap(session.handle(RimeKey(keysym: 0xFF08, mask: 1)))
+        let afterRemoval = try XCTUnwrap(session.handle(RimeKey(keysym: 0xFF08,
+                                                                mask: 1 | 1 << 26)))
         XCTAssertEqual(removed, [first])
         XCTAssertFalse(afterRemoval.candidates.map(\.text).contains(first))
         _ = session.reset()

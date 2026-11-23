@@ -290,6 +290,7 @@ final class InputSessionTests: XCTestCase {
 
     // MARK: - Removing a candidate (D29)
 
+    private let removeKey = RimeKey(keysym: 0xFF08, mask: 1 | 1 << 26)
     private let shiftBackSpace = RimeKey(keysym: 0xFF08, mask: 1)
 
     /// The removed-word list in memory, so these tests never touch RemovedWords.json.
@@ -304,7 +305,7 @@ final class InputSessionTests: XCTestCase {
                      removedWords: { removed.words }, removeWord: { removed.words.append($0) })
     }
 
-    func testShiftBackSpaceRemovesTheEngineHighlight() {
+    func testRemoveKeyRemovesTheEngineHighlight() {
         let engine = StubEngine()
         let removed = RemovedList()
         // librime forgets what it learned, but the word is still in its dictionary.
@@ -313,15 +314,78 @@ final class InputSessionTests: XCTestCase {
         let session = session(engine, removed: removed)
         _ = session.handle(key(0x75))
 
-        let state = session.handle(shiftBackSpace)
+        let state = session.handle(removeKey)
         XCTAssertEqual(removed.words, ["还够"])
         XCTAssertEqual(engine.deletedPageIndexes, [1])
-        XCTAssertEqual(engine.received, [0x75], "Shift+⌫ must not reach process_key while composing")
+        XCTAssertEqual(engine.received, [0x75], "⌘⇧⌫ must not reach process_key while composing")
         XCTAssertEqual(state?.candidates.map(\.text), ["海狗", "海沟"])
         XCTAssertTrue(session.isComposing)
     }
 
-    func testShiftBackSpaceOnARearrangedPageRemovesWhatIsHighlighted() {
+    /// The renderer animates the removed word out of the page as it was shown, once.
+    func testRemovalCarriesThePageAsShown() {
+        let engine = StubEngine()
+        let removed = RemovedList()
+        engine.replies = [paging("haigou", ["海狗", "还够", "海沟"], highlighted: 1),
+                          paging("haigou", ["海狗", "还够", "海沟"])]
+        let session = session(engine, removed: removed)
+        _ = session.handle(key(0x75))
+
+        let removal = session.handle(removeKey)?.removal
+        XCTAssertEqual(removal?.candidates.map(\.text), ["海狗", "还够", "海沟"])
+        XCTAssertEqual(removal?.index, 1)
+        XCTAssertNil(session.handle(key(0xFF54))?.removal, "moving the highlight replays nothing")
+    }
+
+    func testRemovingTwiceFromAnUnchangedPageReplaysTheAnimation() {
+        let engine = StubEngine()
+        let removed = RemovedList()
+        engine.replies = [paging("wsmw", ["无双铭文"]), paging("wsmw", ["无双铭文"]),
+                          paging("wsmw", ["无双铭文"])]
+        let session = session(engine, removed: removed)
+        _ = session.handle(key(0x77))
+
+        let first = session.handle(removeKey)?.removal
+        let second = session.handle(removeKey)?.removal
+        XCTAssertNotNil(first)
+        XCTAssertNotEqual(first, second)
+    }
+
+    func testShiftBackSpaceWhileComposingIsAPlainBackSpace() {
+        let engine = StubEngine()
+        let removed = RemovedList()
+        engine.replies = [paging("le", ["了", "勒"]), paging("l", ["了", "啦"])]
+        let session = session(engine, removed: removed)
+        _ = session.handle(key(0x6C))
+
+        let state = session.handle(shiftBackSpace)
+        XCTAssertEqual(engine.received, [0x6C, 0xFF08])
+        XCTAssertTrue(removed.words.isEmpty)
+        XCTAssertTrue(engine.deletedPageIndexes.isEmpty)
+        XCTAssertNil(state?.removal)
+    }
+
+    func testIdleRemoveKeyIsTheHostApps() {
+        let engine = StubEngine()
+        let removed = RemovedList()
+        let session = session(engine, removed: removed)
+
+        XCTAssertNil(session.handle(removeKey))
+        XCTAssertTrue(engine.received.isEmpty)
+        XCTAssertTrue(removed.words.isEmpty)
+    }
+
+    func testOtherCommandKeysWhileComposingAreTheHostApps() {
+        let engine = StubEngine()
+        engine.replies = [paging("le", ["了", "勒"])]
+        let session = session(engine, removed: RemovedList())
+        _ = session.handle(key(0x6C))
+
+        XCTAssertNil(session.handle(RimeKey(keysym: 0xFF08, mask: 1 << 26)))
+        XCTAssertEqual(engine.received, [0x6C])
+    }
+
+    func testRemoveKeyOnARearrangedPageRemovesWhatIsHighlighted() {
         let engine = StubEngine()
         let removed = RemovedList()
         engine.replies = [paging("cizu", ["次序", "词组", "词库"]), paging("cizu", ["次序", "词组", "词库"])]
@@ -330,13 +394,16 @@ final class InputSessionTests: XCTestCase {
         _ = session.handle(key(0x75))
         _ = session.handle(key(0xFF54))  // highlight 次序, displayed second
 
-        let state = session.handle(shiftBackSpace)
+        let state = session.handle(removeKey)
         XCTAssertEqual(engine.deletedPageIndexes, [0], "displayed slot 1 is engine index 0")
         XCTAssertEqual(removed.words, ["次序"])
         XCTAssertEqual(state?.candidates.map(\.text), ["词组", "词库"])
+        XCTAssertEqual(state?.removal?.candidates.map(\.text), ["词组", "次序", "词库"],
+                       "the ghost is laid out in display order")
+        XCTAssertEqual(state?.removal?.index, 1)
     }
 
-    func testShiftBackSpaceOnAnInsertedCandidateRemovesNothing() {
+    func testRemoveKeyOnAnInsertedCandidateRemovesNothing() {
         let engine = StubEngine()
         let removed = RemovedList()
         engine.replies = [paging("schematics", ["赛车马蹄才是", "是"])]
@@ -344,10 +411,11 @@ final class InputSessionTests: XCTestCase {
                               weights: [WeightRule(input: "schematics", candidate: "schematics")])
         _ = session.handle(key(0x73))
 
-        let state = session.handle(shiftBackSpace)
+        let state = session.handle(removeKey)
         XCTAssertTrue(removed.words.isEmpty)
         XCTAssertTrue(engine.deletedPageIndexes.isEmpty)
         XCTAssertEqual(state?.candidates.first?.text, "schematics")
+        XCTAssertNil(state?.removal, "nothing went, so nothing animates")
     }
 
     func testIdleShiftBackSpaceStillReachesTheEngine() {

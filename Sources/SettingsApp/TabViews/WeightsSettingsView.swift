@@ -5,7 +5,7 @@ import SwiftUI
 /// Settings.json on every keystroke, so a new weight applies to the next composition
 /// without restarting anything.
 ///
-/// D29: the words removed with Shift+⌫. Restoring one restarts the input method, because
+/// D29: the words removed with ⌘⇧⌫. Restoring one restarts the input method, because
 /// librime only drops a word from `dictionary_exclude` when it redeploys.
 struct WeightsSettingsView: View {
     let scheme: CandidateColorScheme
