@@ -29,6 +29,23 @@ then add HAL in System Settings → Keyboard → Text Input → Edit.
 
 Control centre: `~/Applications/HAL.app`. Rime overrides: `~/Library/Application Support/HAL/Rime`.
 
+## Terminals
+
+HAL turns Caps Lock into F18. Terminals send F18 to the shell even after HAL has used it, so every
+switch also types `~`. Ghostty config:
+
+```text
+keybind = f18=ignore
+keybind = shift+f18=ignore
+keybind = alt+f18=ignore
+```
+
+zsh in any other terminal, in `~/.zshrc`:
+
+```zsh
+for s in '^[[32~' '^[[32;2~' '^[[32;3~'; do bindkey -s $s ''; done
+```
+
 ## AI Editing
 
 HAL can proofread or rephrase selected text through either Apple Intelligence or a model server you control.
