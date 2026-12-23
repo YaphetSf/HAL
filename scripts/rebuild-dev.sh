@@ -49,21 +49,27 @@ done
 
 # A bundle is built up beside the installed one, checked, and swapped in by renaming. ditto
 # into an existing bundle would merge the two, leave obsolete resources behind and break the
-# seal (it once left a stale miku.svg in HAL_input).
+# seal (it once left a stale miku.svg in HAL_input). The names are hidden because Launch
+# Services registers any bundle it can see and keeps the entry after the rename.
+beside() { echo "$(dirname "$1")/.$(basename "$1").$2"; }
+
 stage_bundle() {
-  local source="$1" target="$2"
-  mkdir -p "$(dirname "$target")"
-  rm -rf "$target.hal-staging"
-  ditto "$source" "$target.hal-staging"
-  codesign --verify --deep --strict "$target.hal-staging"
+  local source="$1" staged
+  staged="$(beside "$2" staging)"
+  mkdir -p "$(dirname "$staged")"
+  rm -rf "$staged"
+  ditto "$source" "$staged"
+  codesign --verify --deep --strict "$staged"
 }
 
 swap_bundle() {
-  local target="$1"
-  rm -rf "$target.hal-old"
-  if [ -d "$target" ]; then mv "$target" "$target.hal-old"; fi
-  if ! mv "$target.hal-staging" "$target"; then
-    if [ -d "$target.hal-old" ]; then mv "$target.hal-old" "$target"; fi
+  local target="$1" staged old
+  staged="$(beside "$target" staging)"
+  old="$(beside "$target" old)"
+  rm -rf "$old"
+  if [ -d "$target" ]; then mv "$target" "$old"; fi
+  if ! mv "$staged" "$target"; then
+    if [ -d "$old" ]; then mv "$old" "$target"; fi
     return 1
   fi
 }
@@ -109,7 +115,7 @@ echo "==> registering input source"
 
 echo "==> launching"
 /usr/bin/open -g "$INPUT_DEST"
-rm -rf "$INPUT_DEST.hal-old" "$CONTROL_CENTER_DEST.hal-old"
+rm -rf "$(beside "$INPUT_DEST" old)" "$(beside "$CONTROL_CENTER_DEST" old)"
 for _ in {1..50}; do
   if pid="$(pgrep -nx "$APP_NAME")"; then
     version() { /usr/libexec/PlistBuddy -c "Print :$1" "$INPUT_DEST/Contents/Info.plist"; }
