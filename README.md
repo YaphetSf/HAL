@@ -16,8 +16,11 @@
 - **`EN+`** (Shift + Caps Lock) completes English words from the system dictionary as you
   type; **`EN`** is a plain passthrough.
 - **The word list is yours.** While typing, ⌘⇧↩ puts the highlighted word first, ⌘⇧⌫
-  removes it for good and ⌘Z undoes either. HAL → Words lists them all and takes new ones,
-  which then turn up inside sentences too.
+  removes it for good and ⌘Z undoes either. A word HAL does not offer takes one ⌘⇧↩ per
+  character. HAL → Words lists them all and takes new ones, which then turn up inside
+  sentences too.
+- **Rare characters by their radical.** A backquote and the radical's Pinyin narrow the list
+  down: `` yan`nv `` leaves the ones with 女.
 - **Proofread or rephrase the selection** with Option + Caps Lock, on Apple Intelligence or
   a model server of your own.
 - **Fuzzy Pinyin rules you write yourself**, from any spelling to any syllable.

@@ -37,7 +37,8 @@ final class RimeEngineTests: XCTestCase {
     }
 
     override func tearDown() {
-        press(Keysym.escape)
+        // Behind a pick the first Esc only drops the letters.
+        while session.isComposing { press(Keysym.escape) }
         AddedWords.save([])
         RemovedWords.save(RemovedWords.defaults)
     }
@@ -68,6 +69,16 @@ final class RimeEngineTests: XCTestCase {
 
     private func add(_ input: String, _ word: String) throws {
         AddedWords.add(try XCTUnwrap(AddedWord(input: input, word: word)))
+    }
+
+    /// Moves the highlight to `word`, however far down the list it is.
+    private func highlight(_ word: String, line: UInt = #line) {
+        var state = session.turnPage(forward: false)
+        for _ in 0..<400 {
+            guard let shown = state, shown.candidates[shown.highlightedIndex].text != word else { return }
+            state = press(Keysym.nextCandidate)
+        }
+        XCTFail("\(word) is not offered", line: line)
     }
 
     // MARK: - Composing
@@ -269,6 +280,73 @@ final class RimeEngineTests: XCTestCase {
         try add("nihao", "你好")
         RimeEngine.shared.alignWords()
         XCTAssertEqual(AddedWords.load().first?.taught, false)
+    }
+
+    /// A word no dictionary has: 芷 is the 40th of its syllable, and looking for it once has
+    /// to be enough.
+    func testPinPutsAWordTogether() throws {
+        XCTAssertFalse(offered("zhizhi").contains("芷芷"), "precondition")
+        type("zhizhi")
+        highlight("芷")
+        let taken = session.handle(.pin).state
+        XCTAssertEqual(taken?.composition?.text, "芷zhi")
+        XCTAssertEqual(taken?.candidates.first?.text, "芷")
+        let added = session.handle(.pin).state
+        XCTAssertEqual(added?.composition, Composition(text: "zhi zhi", cursor: 7))
+        XCTAssertEqual(added?.candidates.first?.text, "芷芷")
+        XCTAssertEqual(type(" ")?.commitText, "芷芷")
+
+        XCTAssertNotEqual(offered("woxihuanzhizhi").first, "我喜欢芷芷", "precondition")
+        RimeEngine.shared.alignWords()
+        XCTAssertEqual(AddedWords.load(), [try XCTUnwrap(AddedWord(input: "zhizhi", word: "芷芷", taught: true))])
+        XCTAssertEqual(offered("woxihuanzhizhi").first, "我喜欢芷芷")
+        AddedWords.save([])
+        RimeEngine.shared.alignWords()
+        XCTAssertFalse(offered("zhizhi").contains("芷芷"))
+    }
+
+    /// The word in front stays picked and the letters behind the caret stay typed.
+    func testPinPutsAWordTogetherInTheMiddle() {
+        type("wojiaoziyihao")
+        highlight("我叫")
+        type(" ")
+        press(Keysym.left, RimeKey.Mask.alt)
+        highlight("梓")
+        XCTAssertEqual(type(" ")?.composition?.text, "我叫梓yihao")
+        highlight("逸")
+        let state = session.handle(.pin).state
+        XCTAssertEqual(AddedWords.load().map(\.id), ["ziyi 梓逸"])
+        XCTAssertEqual(state?.composition, Composition(text: "我叫zi yihao", cursor: 7))
+        XCTAssertEqual(state?.candidates.first?.text, "梓逸")
+
+        let undone = session.handle(.undo).state
+        XCTAssertEqual(undone?.composition, Composition(text: "我叫梓yihao", cursor: 5))
+        XCTAssertEqual(undone.map { $0.candidates[$0.highlightedIndex].text }, "逸")
+    }
+
+    /// Whatever the caret does, ⌘⇧↩ never commits.
+    func testPinWithTheCaretInFront() {
+        let first = texts(type("ziyi")).first
+        press(Keysym.home)
+        let state = session.handle(.pin).state
+        XCTAssertNil(state?.commitText)
+        XCTAssertEqual(state?.candidates.first?.text, first)
+        XCTAssertEqual(AddedWords.load().map(\.input), ["ziyi"])
+
+        highlight("梓")
+        XCTAssertNil(session.handle(.pin).state?.commitText)
+        XCTAssertEqual(AddedWords.load().count, 1, "a character is not the word for both syllables")
+    }
+
+    /// rime-ice's own filter: a backquote and the radical's pinyin.
+    func testARadicalFindsACharacter() throws {
+        let state = type("zhizhi`c")
+        let index = try XCTUnwrap(texts(state).firstIndex(of: "芷"), "\(texts(state))")
+        XCTAssertEqual(type("\(index + 1)")?.candidates.first?.text, "芷")
+        let added = session.handle(.pin).state
+        XCTAssertEqual(AddedWords.load().map(\.id), ["zhizhi 芷芷"])
+        XCTAssertEqual(added?.composition?.text, "zhi zhi")
+        XCTAssertEqual(added?.candidates.first?.text, "芷芷")
     }
 
     /// Letters behind the caret were not part of the choice.

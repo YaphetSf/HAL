@@ -11,9 +11,12 @@ private final class FakeEngine: InputEngine {
     private(set) var forgotten: [String] = []
 
     private var picked = ""
+    private var pickedInput = ""
     private var input = ""
+    private var after = ""
 
     private var list: [String] { lists[input] ?? [] }
+    private var letters: String { String(input.prefix { $0 != "`" }) }
 
     func process(keysym: Int32, modifiers: Int32) -> EngineUpdate? {
         let key = RimeKey(keysym: keysym, mask: modifiers)
@@ -28,7 +31,7 @@ private final class FakeEngine: InputEngine {
             highlighted = 0
             return update()
         }
-        if character.isLetter {
+        if character.isLetter || character == "`" {
             input.append(character)
             highlighted = 0
             return update()
@@ -54,21 +57,29 @@ private final class FakeEngine: InputEngine {
 
     func select(_ index: Int) -> EngineUpdate {
         let word = list[index]
-        guard let length = lengths[word], length < input.count else { return commitAll(picked + word) }
+        guard let length = lengths[word], length < letters.count else { return commitAll(picked + word) }
         picked += word
-        input.removeFirst(length)
+        pickedInput += input.prefix(length)
+        // rime-ice keeps the backquote for the next character's radical.
+        input = letters.dropFirst(length) + (input.contains("`") ? "`" : "")
         highlighted = 0
         return update()
     }
 
     func commit(_ word: String) -> EngineUpdate { commitAll(picked + word) }
 
+    func compose(_ input: String, after: String, picking words: [String]) -> EngineUpdate {
+        _ = commitAll(nil)
+        (self.input, self.after) = (input, after)
+        return words.reduce(update()) { _, word in select(list.firstIndex(of: word)!) }
+    }
+
     func forget(_ word: String, input: String) {
         forgotten.append("\(input) \(word)")
     }
 
     private func commitAll(_ text: String?) -> EngineUpdate {
-        (picked, input, highlighted) = ("", "", 0)
+        (picked, pickedInput, input, after, highlighted) = ("", "", "", "", 0)
         return EngineUpdate(commitText: text)
     }
 
@@ -76,9 +87,10 @@ private final class FakeEngine: InputEngine {
         guard !input.isEmpty else { return .idle }
         let text = picked + input
         let word = list.indices.contains(highlighted) ? list[highlighted] : ""
-        return EngineUpdate(composition: Composition(text: text, cursor: text.utf16.count),
-                            input: input, highlightedIndex: highlighted,
-                            coversInput: (lengths[word] ?? input.count) >= input.count)
+        return EngineUpdate(composition: Composition(text: text + after, cursor: text.utf16.count),
+                            picked: picked, pickedInput: pickedInput, input: input, after: after,
+                            highlightedIndex: highlighted,
+                            coversInput: (lengths[word] ?? letters.count) >= letters.count)
     }
 }
 
@@ -268,6 +280,7 @@ final class InputSessionTests: XCTestCase {
             func highlight(_ index: Int) -> EngineUpdate { .idle }
             func select(_ index: Int) -> EngineUpdate { XCTFail("nothing may be picked"); return .idle }
             func commit(_ word: String) -> EngineUpdate { .idle }
+            func compose(_ input: String, after: String, picking words: [String]) -> EngineUpdate { .idle }
             func forget(_ word: String, input: String) {}
         }
         session = InputSession(engine: Recognizer())
@@ -299,6 +312,34 @@ final class InputSessionTests: XCTestCase {
         XCTAssertEqual(state?.composition?.text, "逆hao")
         XCTAssertEqual(texts(state), ["好", "号"])
         XCTAssertEqual(type("2")?.commitText, "逆号")
+    }
+
+    func testWhatWasPickedComesFirstWhenTheSameLettersFollow() {
+        engine.lists = ["zhizhi": ["制止", "芷"], "zhi": ["只", "之", "芷"]]
+        engine.lengths = ["芷": 3]
+        type("zhizhi")
+        let state = type("2")
+        XCTAssertEqual(texts(state), ["芷", "只", "之"])
+        XCTAssertEqual(state?.highlightedIndex, 0)
+        XCTAssertEqual(engine.highlighted, 2, "it stays the engine's, which then learns the word")
+        XCTAssertEqual(type(" ")?.commitText, "芷芷")
+    }
+
+    func testWhatWasPickedIsLookedForAsFarAsItTakes() {
+        engine.lists = ["zhizhi": ["芷"], "zhi": (0..<70).map { "字\($0)" } + ["芷"]]
+        engine.lengths = ["芷": 3]
+        type("zhizhi")
+        XCTAssertEqual(texts(type("1")).first, "芷")
+    }
+
+    func testOtherLettersOrALoneInitialRepeatNothing() {
+        engine.lists = ["ziyi": ["梓"], "yi": ["一", "梓"], "yy": ["音"], "y": ["有", "音"]]
+        engine.lengths = ["梓": 2, "音": 1]
+        type("ziyi")
+        XCTAssertEqual(texts(type("1")), ["一", "梓"])
+        press(Keysym.escape)
+        type("yy")
+        XCTAssertEqual(texts(type("1")), ["有", "音"])
     }
 
     // MARK: - Added words (D25)
@@ -387,12 +428,75 @@ final class InputSessionTests: XCTestCase {
         XCTAssertEqual(AddedWords.load().first?.taught, true, "librime still knows it from HAL")
     }
 
-    func testPinIgnoresACandidateForPartOfTheInput() {
-        engine.lists = ["nihao": ["逆", "你好"]]
-        engine.lengths = ["逆": 2]
-        type("nihao")
-        XCTAssertEqual(texts(session.handle(.pin).state), ["逆", "你好"])
-        XCTAssertTrue(AddedWords.load().isEmpty)
+    func testPinPutsAWordTogether() {
+        engine.lists = ["zhizhi": ["制止", "芷"], "zhi": ["只", "之", "芷"]]
+        engine.lengths = ["芷": 3]
+        type("zhizhi")
+        press(Keysym.nextCandidate)
+        XCTAssertEqual(session.handle(.pin).state?.composition?.text, "芷zhi")
+        XCTAssertTrue(AddedWords.load().isEmpty, "there is more to come")
+
+        let state = session.handle(.pin).state
+        XCTAssertEqual(AddedWords.load(), [AddedWord(input: "zhizhi", word: "芷芷")])
+        XCTAssertEqual(state?.composition?.text, "zhizhi")
+        XCTAssertEqual(texts(state), ["芷芷", "制止", "芷"])
+        XCTAssertEqual(state?.highlightedIndex, 0)
+        XCTAssertNil(state?.commitText)
+        XCTAssertEqual(type(" ")?.commitText, "芷芷")
+    }
+
+    func testPinTakesWordsOfAnyLength() {
+        engine.lists = ["zhilanhua": ["芷"], "lanhua": ["兰花"], "lanzhicao": ["兰芷"], "cao": ["草"]]
+        engine.lengths = ["芷": 3, "兰芷": 6]
+        for code in ["zhilanhua", "lanzhicao"] {
+            type(code)
+            _ = session.handle(.pin)
+            _ = session.handle(.pin)
+            press(Keysym.escape)
+        }
+        XCTAssertEqual(AddedWords.load().map(\.id), ["lanzhicao 兰芷草", "zhilanhua 芷兰花"])
+    }
+
+    func testCharactersPickedOneByOneAreOneWord() {
+        engine.lists = ["wojiaoziyi": ["我叫"], "ziyi": ["字义", "梓"], "yi": ["一", "逸"]]
+        engine.lengths = ["我叫": 6, "梓": 2]
+        type("wojiaoziyi12")
+        press(Keysym.nextCandidate)
+        let state = session.handle(.pin).state
+        XCTAssertEqual(AddedWords.load().map(\.id), ["ziyi 梓逸"], "the word in front is not part of it")
+        XCTAssertEqual(state?.composition?.text, "我叫ziyi")
+        XCTAssertEqual(texts(state), ["梓逸", "字义", "梓"])
+        XCTAssertEqual(type(" ")?.commitText, "我叫梓逸")
+    }
+
+    func testPinOnAWordBehindAPickedCharacterIsAboutThatWord() {
+        engine.lists = ["wochifan": ["我"], "chifan": ["痴返", "吃饭"]]
+        engine.lengths = ["我": 2]
+        type("wochifan1")
+        press(Keysym.nextCandidate)
+        let state = session.handle(.pin).state
+        XCTAssertEqual(AddedWords.load().map(\.id), ["chifan 吃饭"])
+        XCTAssertEqual(state?.composition?.text, "我chifan")
+        XCTAssertEqual(texts(state), ["吃饭", "痴返"])
+    }
+
+    /// A radical behind a backquote narrows the list down and is no part of the code.
+    func testPinWithARadicalIsAboutTheLettersInFrontOfIt() {
+        engine.lists = ["yan": ["眼", "嫣", "妍"], "yan`n": ["嫣", "妍"]]
+        type("yan`n")
+        press(Keysym.nextCandidate)
+        let state = session.handle(.pin).state
+        XCTAssertEqual(AddedWords.load(), [AddedWord(input: "yan", word: "妍", taught: false)])
+        XCTAssertEqual(state?.composition?.text, "yan")
+        XCTAssertEqual(texts(state), ["妍", "眼", "嫣"])
+    }
+
+    func testARadicalLeavesOutWhatHALWouldAdd() throws {
+        engine.lists = ["yi`n": ["衣", "疫"], "yi`": ["一"]]
+        try add("yi", "亿")
+        try add("yin", "音")
+        XCTAssertEqual(texts(type("yi`")), ["亿", "一"])
+        XCTAssertEqual(texts(type("n")), ["衣", "疫"], "yi`n is not the code yin either")
     }
 
     func testPinBringsBackARemovedWord() {
@@ -422,6 +526,16 @@ final class InputSessionTests: XCTestCase {
         XCTAssertTrue(engine.forgotten.isEmpty, "it can still be taken back")
         type(" ")
         XCTAssertEqual(engine.forgotten, ["haigou 还够"])
+    }
+
+    func testRemoveWithARadicalIsAboutTheLettersInFrontOfIt() throws {
+        engine.lists = ["yi`n": ["衣", "疫"]]
+        try add("yi", "衣", taught: true)
+        type("yi`n")
+        XCTAssertEqual(texts(session.handle(.remove).state), ["疫"])
+        XCTAssertTrue(AddedWords.load().isEmpty)
+        type(" ")
+        XCTAssertEqual(engine.forgotten, ["yi 衣"])
     }
 
     func testRemovingTheLastSlotMovesTheHighlightBack() {
@@ -482,8 +596,22 @@ final class InputSessionTests: XCTestCase {
     func testIdleWordKeysAreTheHostApps() {
         for key in [RimeKey.remove, .pin, .undo] {
             XCTAssertEqual(session.handle(key), .pass)
+            XCTAssertEqual(session.handle(key, isRepeat: true), .pass)
         }
         XCTAssertEqual(wordChanges, 0)
+    }
+
+    func testAWordKeyHeldDownActsOnce() {
+        engine.lists = ["haigou": ["海狗", "还够", "海沟"]]
+        type("haigou")
+        for key in [RimeKey.remove, .pin, .undo] {
+            _ = session.handle(key)
+            for _ in 0..<3 { XCTAssertEqual(session.handle(key, isRepeat: true), .swallow) }
+        }
+        XCTAssertEqual(RemovedWords.load(), ["海狗"])
+        XCTAssertTrue(AddedWords.load().isEmpty)
+        XCTAssertEqual(session.handle(RimeKey(keysym: Keysym.nextCandidate), isRepeat: true).state?.highlightedIndex, 1,
+                       "the arrows go on")
     }
 
     func testShiftBackSpaceWhileComposingIsAPlainBackSpace() {
@@ -514,6 +642,37 @@ final class InputSessionTests: XCTestCase {
 
         type(" ")
         XCTAssertTrue(engine.forgotten.isEmpty)
+    }
+
+    func testUndoTakesAWordApartAgain() {
+        engine.lists = ["zhizhi": ["制止", "芷"], "zhi": ["只", "之", "芷"]]
+        engine.lengths = ["芷": 3]
+        type("zhizhi")
+        press(Keysym.nextCandidate)
+        _ = session.handle(.pin)
+        _ = session.handle(.pin)
+
+        let once = session.handle(.undo).state
+        XCTAssertTrue(AddedWords.load().isEmpty)
+        XCTAssertEqual(once?.composition?.text, "芷zhi")
+        XCTAssertEqual(texts(once), ["芷", "只", "之"])
+        let twice = session.handle(.undo).state
+        XCTAssertEqual(twice?.composition?.text, "zhizhi")
+        XCTAssertEqual(texts(twice), ["制止", "芷"])
+        XCTAssertEqual(twice?.highlightedIndex, 1, "back on the character")
+        XCTAssertEqual(session.handle(.undo), .pass)
+    }
+
+    func testUndoKeepsWhatWasTypedSince() {
+        engine.lists = ["shi": ["是", "时", "事"], "shiq": ["事情", "时期"]]
+        type("shi")
+        press(Keysym.nextCandidate)
+        _ = session.handle(.remove)
+        type("q")
+        let state = session.handle(.undo).state
+        XCTAssertTrue(RemovedWords.load().isEmpty)
+        XCTAssertEqual(texts(state), ["事情", "时期"])
+        XCTAssertEqual(state?.highlightedIndex, 0, "the second word of another list is nobody's choice")
     }
 
     func testUndoEndsWithTheComposition() {

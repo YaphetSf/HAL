@@ -63,6 +63,18 @@ final class RimeEngine: InputEngine {
         return update
     }
 
+    func compose(_ input: String, after: String, picking words: [String]) -> EngineUpdate {
+        guard let api = readyAPI() else { return .idle }
+        api.clear_composition(sessionID)
+        _ = api.set_input(sessionID, input + after)
+        for word in words {
+            guard let index = index(of: word) else { break }
+            _ = api.select_candidate(sessionID, index)
+        }
+        if !after.isEmpty { api.set_caret_pos(sessionID, input.utf8.count) }
+        return read(api)
+    }
+
     // MARK: - What librime learned
 
     /// Composes `word` once from the letters of `input`, so that librime learns it with the
@@ -76,8 +88,7 @@ final class RimeEngine: InputEngine {
 
         var rest = Substring(word)
         while !rest.isEmpty {
-            // Homophones of a single syllable run into the hundreds.
-            let match = candidates(from: 0, count: 400).enumerated()
+            let match = candidates(from: 0, count: Self.homophones).enumerated()
                 .filter { !$0.element.text.isEmpty && rest.hasPrefix($0.element.text) }
                 .max { $0.element.text.count < $1.element.text.count }
             guard let match else { return false }
@@ -92,9 +103,16 @@ final class RimeEngine: InputEngine {
     func forget(_ word: String, input: String) {
         guard let api = readyAPI(), api.set_input(sessionID, input) != 0 else { return }
         defer { finishLearning(api) }
-        guard let index = candidates(from: 0, count: 400).firstIndex(where: { $0.text == word }) else { return }
+        guard let index = index(of: word) else { return }
         // librime answers true whether or not there was a learned entry to forget.
         _ = api.delete_candidate(sessionID, index)
+    }
+
+    /// The characters of a single syllable run into the hundreds.
+    private static let homophones = 400
+
+    private func index(of word: String) -> Int? {
+        candidates(from: 0, count: Self.homophones).firstIndex { $0.text == word }
     }
 
     /// Brings librime's own dictionary in line with the added words: teaches the new ones and
@@ -163,21 +181,27 @@ final class RimeEngine: InputEngine {
         let text = String(cString: preedit)
         let cursor = Int(context.composition.cursor_pos)
         update.composition = Composition(text: text, cursor: Self.utf16Offset(ofUTF8Byte: cursor, in: text))
-        update.input = position(api).input
+        let position = position(api)
+        (update.picked, update.pickedInput) = (position.picked, position.pickedInput)
+        (update.input, update.after) = (position.input, position.after)
         update.highlightedIndex = Int(context.menu.page_no * context.menu.page_size
                                       + context.menu.highlighted_candidate_index)
-        update.coversInput = Int(context.composition.sel_end) == cursor
+        // No candidate reaches into the radical behind a backquote.
+        update.coversInput = position.covered >= update.letters.utf8.count
         return update
     }
 
     /// Where the candidates stand in what was typed.
     private struct Position {
-        /// Text that part of the input has already been turned into.
+        /// Text that part of the input has already been turned into, and the letters of it.
         var picked = ""
+        var pickedInput = ""
         /// The letters the candidates stand for.
         var input = ""
         /// Letters behind the caret.
         var after = ""
+        /// How many letters of `input` the highlighted candidate uses up.
+        var covered = 0
     }
 
     /// librime reports what the candidates cover in terms of the preedit, HAL needs it in
@@ -194,14 +218,17 @@ final class RimeEngine: InputEngine {
 
         let shown = Array(String(cString: preedit).utf8)
         let start = min(max(0, Int(context.composition.sel_start)), shown.count)
-        let unpicked = shown[start...].count { $0 != UInt8(ascii: " ") }
-        let begin = start == 0 ? 0 : max(0, typed.count - unpicked)
+        let stop = min(max(start, Int(context.composition.sel_end)), shown.count)
+        let lettersFrom = { (offset: Int) in shown[offset...].count { $0 != UInt8(ascii: " ") } }
+        let begin = start == 0 ? 0 : max(0, typed.count - lettersFrom(start))
         let caret = min(Int(api.get_caret_pos(sessionID)), typed.count)
         // With the caret in front of everything librime offers candidates for all of it.
         let end = caret > begin ? caret : typed.count
         return Position(picked: String(decoding: shown[..<start], as: UTF8.self),
+                        pickedInput: String(decoding: typed[..<begin], as: UTF8.self),
                         input: String(decoding: typed[begin..<end], as: UTF8.self),
-                        after: String(decoding: typed[end...], as: UTF8.self))
+                        after: String(decoding: typed[end...], as: UTF8.self),
+                        covered: typed.count - lettersFrom(stop) - begin)
     }
 
     private func takeCommit(_ api: RimeApi) -> String? {

@@ -23,6 +23,10 @@ protocol InputEngine {
     /// Commits `word`, which the engine does not offer, in place of the current `input`.
     func commit(_ word: String) -> EngineUpdate
 
+    /// Composes `input` anew, with `words` picked one after the other from its beginning and
+    /// `after` behind the caret.
+    func compose(_ input: String, after: String, picking words: [String]) -> EngineUpdate
+
     /// Drops what the engine learned about `word` from being typed as `input` (D29).
     func forget(_ word: String, input: String)
 }
@@ -32,15 +36,26 @@ protocol InputEngine {
 struct EngineUpdate: Equatable {
     /// nil when nothing is being composed.
     var composition: Composition?
-    /// The letters the candidates stand for: everything typed, or what is left of it once
-    /// part has been picked.
+    /// The text part of the input has been turned into already, and the letters that went
+    /// into it.
+    var picked = ""
+    var pickedInput = ""
+    /// What the candidates stand for: everything typed, or what is left of it once part has
+    /// been picked.
     var input = ""
+    /// Letters behind the caret, which the candidates leave alone.
+    var after = ""
     /// The candidate the engine itself would commit.
     var highlightedIndex = 0
-    /// Whether that candidate uses up all of `input`.
+    /// Whether that candidate uses up all of `letters`.
     var coversInput = false
     /// Non-nil when this key produced text the client must insert.
     var commitText: String?
 
     static let idle = EngineUpdate()
+
+    /// `input` up to the backquote behind which a radical is spelled (D25).
+    var letters: String { String(input.prefix { $0 != "`" }) }
+    /// Whether a radical narrows the list down.
+    var isNarrowed: Bool { input.count > letters.count + 1 }
 }

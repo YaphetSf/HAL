@@ -36,15 +36,27 @@ final class InputSession {
     private var slots: [CandidateSlot] = []
     /// Index into `slots`; the page on display is the one it falls on.
     private var highlighted = 0
+    /// What has been picked of this composition, piece by piece.
+    private var picks: [Pick] = []
 
     /// This composition's word edits, so ⌘Z can take them back while it lasts.
     private var edits: [Edit] = []
     private var removals = 0
 
+    private struct Pick: Equatable {
+        var text: String
+        /// The letters it was picked for.
+        var input: String
+        /// Whether ⌘⇧↩ took it, as part of the word being added.
+        var isTaken = false
+    }
+
     private struct Edit {
-        /// Both lists as they were before.
+        /// Both lists and the composition as they were before.
         var added: [AddedWord]
         var removed: [String]
+        var picks: [Pick]
+        var input: String
         var highlighted: Int
         /// What librime has to forget once the composition is over.
         var forgotten: (word: String, input: String)?
@@ -57,7 +69,7 @@ final class InputSession {
 
     var isComposing: Bool { update.composition != nil }
 
-    func handle(_ key: RimeKey) -> KeyReply {
+    func handle(_ key: RimeKey, isRepeat: Bool = false) -> KeyReply {
         guard isComposing else {
             guard !key.isCommand, key != .unused,
                   let next = engine.process(keysym: key.keysym, modifiers: key.mask)
@@ -65,6 +77,8 @@ final class InputSession {
             return .draw(adopt(next))
         }
         switch key {
+        // Held down, these would go through one word after the other.
+        case _ where isRepeat && [.remove, .pin, .undo].contains(key): return .swallow
         case .remove: return .draw(removeHighlighted())
         case .pin: return .draw(pinHighlighted())
         case .undo: return undoEdit().map(KeyReply.draw) ?? .pass
@@ -133,6 +147,7 @@ final class InputSession {
     /// Takes over what the engine reports and rebuilds the list from it.
     private func adopt(_ next: EngineUpdate) -> EngineState {
         update = next
+        trackPicks()
         rebuildList()
         // librime points past its first candidate only after ⌫ reopened a pick.
         highlighted = next.highlightedIndex == 0 ? 0 : position(ofEngineIndex: next.highlightedIndex)
@@ -148,6 +163,9 @@ final class InputSession {
         isFetchedToTheEnd = !isComposing
         // Before anything is arranged: an added word librime offers too is an ordinary pick.
         fetchMore()
+        if let repeated {
+            while !fetched.contains(where: { $0.text == repeated }), !isFetchedToTheEnd { fetchMore() }
+        }
         reach(1)
     }
 
@@ -169,15 +187,45 @@ final class InputSession {
         // A word HAL taught librime is still in this composition's list when the user takes
         // it back.
         let withdrawn = edits.compactMap(\.forgotten?.word)
-        let pipeline = CandidatePipeline(processors: [
-            RemovedWordsProcessor(words: Set(RemovedWords.load() + withdrawn)),
-            AddedWordsProcessor(words: AddedWords.load())
-        ])
-        slots = pipeline.arrange(fetched, input: update.input)
+        var processors: [CandidateProcessor] = [
+            RemovedWordsProcessor(words: Set(RemovedWords.load() + withdrawn))
+        ]
+        // Next to a radical HAL has nothing to add: it does not know which words have it.
+        if !update.isNarrowed {
+            processors += [AddedWordsProcessor(words: AddedWords.load()),
+                           RepeatedPickProcessor(text: repeated)]
+        }
+        slots = CandidatePipeline(processors: processors).arrange(fetched, input: update.input)
         // Nothing but removed words: an empty row would leave Space nothing to commit.
         if slots.isEmpty, isFetchedToTheEnd {
             slots = CandidatePipeline(processors: []).arrange(fetched, input: update.input)
         }
+    }
+
+    /// The last pick, when the same letters follow it. A lone initial says too little.
+    private var repeated: String? {
+        guard let last = picks.last, !update.isNarrowed else { return nil }
+        let code = AddedWord.code(last.input)
+        return code.count > 1 && code == AddedWord.code(update.letters) ? last.text : nil
+    }
+
+    /// The engine reports what has been picked as one text; the steps it grew by are the picks.
+    private func trackPicks() {
+        // ⌫ right after a pick reopens it.
+        while !picks.isEmpty, !update.picked.hasPrefix(picks.map(\.text).joined()) { picks.removeLast() }
+        let text = update.picked.dropFirst(picks.map(\.text).joined().count)
+        guard !text.isEmpty else { return }
+        let input = update.pickedInput.dropFirst(picks.map(\.input).joined().count)
+        picks.append(Pick(text: String(text), input: String(input)))
+    }
+
+    /// Goes back to where just `picks` had been picked, with the whole list for the rest.
+    private func recompose(picking picks: [Pick]) {
+        self.picks = picks
+        update = engine.compose(update.pickedInput + update.letters, after: update.after,
+                                picking: picks.map(\.text))
+        trackPicks()
+        rebuildList()
     }
 
     private func position(ofEngineIndex index: Int) -> Int {
@@ -326,11 +374,10 @@ final class InputSession {
         guard slots.indices.contains(highlighted) else { return state() }
         let shown = state()
         let word = slots[highlighted].candidate.text
-        let input = update.input
+        let input = update.letters
         let added = AddedWords.load().first { $0.input == AddedWord.code(input) && $0.word == word }
 
-        edits.append(Edit(added: AddedWords.load(), removed: RemovedWords.load(),
-                          highlighted: highlighted))
+        rememberForUndo()
         if let added {
             AddedWords.remove(added)
             if added.taught == true { forgetLater(word, input: input) }
@@ -351,23 +398,53 @@ final class InputSession {
                                                index: shown.highlightedIndex, serial: removals))
     }
 
-    /// ⌘⇧↩. The highlighted candidate comes first for this code from now on. One that uses
-    /// only part of the input has no code of its own to be first for.
+    /// ⌘⇧↩. The highlighted candidate comes first for this code from now on. One that leaves
+    /// part of the input over is the beginning of a word nobody offers: it is picked, and the
+    /// ⌘⇧↩ that uses up the input adds the whole word.
     private func pinHighlighted() -> EngineState {
         guard slots.indices.contains(highlighted) else { return state() }
         let slot = slots[highlighted]
-        guard slot.engineIndex == nil || update.coversInput,
-              let word = AddedWord(input: update.input, word: slot.candidate.text, taught: false),
-              AddedWords.load().first(where: { $0.input == word.input })?.id != word.id
+        if let index = slot.engineIndex {
+            // librime's highlight does not move while the caret is in front of everything.
+            guard index == update.highlightedIndex else { return state() }
+            guard update.coversInput else { return takeHighlighted() }
+        }
+
+        let beginning = beginning(of: slot.candidate.text)
+        // Whether librime offers a word put together here is for `alignWords` to find out.
+        guard let word = AddedWord(input: beginning.map(\.input).joined() + update.letters,
+                                   word: beginning.map(\.text).joined() + slot.candidate.text,
+                                   taught: beginning.isEmpty ? false : nil)
         else { return state() }
-        edits.append(Edit(added: AddedWords.load(), removed: RemovedWords.load(),
-                          highlighted: highlighted))
+        let isInPlace = beginning.isEmpty && !update.isNarrowed
+        if isInPlace, AddedWords.load().first(where: { $0.input == word.input })?.id == word.id {
+            return state()
+        }
+        rememberForUndo()
         AddedWords.add(word)
-        arrange()
+        if isInPlace { arrange() } else { recompose(picking: picks.dropLast(beginning.count)) }
         highlighted = 0
         followHighlight()
         wordsDidChange()
         return state()
+    }
+
+    private func takeHighlighted() -> EngineState {
+        rememberForUndo()
+        let state = pick(highlighted)
+        if let last = picks.indices.last { picks[last].isTaken = true }
+        return state
+    }
+
+    /// The picks that make one word with `text`: what ⌘⇧↩ took, and characters picked one by
+    /// one in front of another.
+    private func beginning(of text: String) -> [Pick] {
+        picks.reversed().prefix { $0.isTaken || ($0.text.count == 1 && text.count == 1) }.reversed()
+    }
+
+    private func rememberForUndo() {
+        edits.append(Edit(added: AddedWords.load(), removed: RemovedWords.load(),
+                          picks: picks, input: update.input, highlighted: highlighted))
     }
 
     /// ⌘Z, only as long as this composition has an edit to take back.
@@ -375,9 +452,11 @@ final class InputSession {
         guard let edit = edits.popLast() else { return nil }
         AddedWords.save(edit.added)
         RemovedWords.save(edit.removed)
-        arrange()
-        reach(edit.highlighted + 1)
-        highlighted = max(0, min(edit.highlighted, slots.count - 1))
+        if picks == edit.picks { arrange() } else { recompose(picking: edit.picks) }
+        // Behind other letters the highlight would be on a word nobody chose.
+        let target = update.input == edit.input ? edit.highlighted : 0
+        reach(target + 1)
+        highlighted = max(0, min(target, slots.count - 1))
         followHighlight()
         wordsDidChange()
         return state()

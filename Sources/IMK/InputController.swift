@@ -178,7 +178,7 @@ final class InputController: IMKInputController {
         if Self.isAsciiMode { return handleEnglish(event, client: sender) }
 
         guard let key = KeyEventMapper.map(Self.keyEvent(from: event)) else { return false }
-        let reply = Self.session.handle(key)
+        let reply = Self.session.handle(key, isRepeat: event.isARepeat)
         if let state = reply.state { render(state, client: sender) }
         return reply.isHandled
     }

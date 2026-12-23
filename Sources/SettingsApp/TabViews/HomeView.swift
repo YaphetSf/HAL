@@ -15,12 +15,13 @@ struct HomeView: View {
             }
             PageSection(title: "Typing Chinese") {
                 Rows {
-                    shortcut("Put the word first", ["⌘", "⇧", "↩"])
+                    shortcut("Add the word, or put it first", ["⌘", "⇧", "↩"])
                     shortcut("Remove the word", ["⌘", "⇧", "⌫"])
                     shortcut("Undo either", ["⌘", "Z"])
                     shortcut("Next syllable", ["Tab"])
                     shortcut("Delete a syllable", ["⌥", "⌫"])
                     shortcut("First or last character of the word", ["["], ["]"])
+                    shortcut("Only characters with the radical 女", ["`", "N", "V"])
                     shortcut("Turn the page", ["↑"], ["↓"])
                     shortcut("Keep the letters", ["↩"])
                 }

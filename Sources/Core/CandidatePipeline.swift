@@ -45,3 +45,17 @@ struct AddedWordsProcessor: CandidateProcessor {
         } + slots.filter { !front.contains($0.candidate.text) }
     }
 }
+
+/// The same letters twice in a row are mostly the same character twice, so what was picked for
+/// the first ones is in front for the second.
+struct RepeatedPickProcessor: CandidateProcessor {
+    /// nil when it is not the same letters again.
+    let text: String?
+
+    func arrange(_ slots: [CandidateSlot], input: String) -> [CandidateSlot] {
+        guard let index = slots.firstIndex(where: { $0.candidate.text == text }) else { return slots }
+        var slots = slots
+        slots.insert(slots.remove(at: index), at: 0)
+        return slots
+    }
+}
