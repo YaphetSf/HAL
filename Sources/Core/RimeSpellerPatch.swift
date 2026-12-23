@@ -68,12 +68,9 @@ enum RimeSpellerPatch {
         if let pattern = recognizerPattern(forAsciiPhrases: settings.asciiPhrases) {
             lines.append("  \"recognizer/patterns/hal_ascii_pass\": \(quoted(pattern))")
         }
-        // A one-character word can be the only entry under its code (rime-ice's A–Z, 给),
-        // and librime 1.17 crashes once dictionary_exclude empties that group (D29).
-        let excluded = removedWords.filter { $0.count > 1 }
-        if !excluded.isEmpty {
+        if !removedWords.isEmpty {
             lines.append("  \"translator/dictionary_exclude\":")
-            lines += excluded.map { "    - \(quoted($0))" }
+            lines += removedWords.map { "    - \(quoted($0))" }
         }
         return lines
     }

@@ -338,20 +338,23 @@ final class RimeEngineTests: XCTestCase {
     /// Also proves that a word starting with a YAML indicator does not cost the patch.
     func testARemovedWordLeavesSentencesAfterARebuild() {
         XCTAssertEqual(offered("womenmingtianqushanghai").first, "我们明天去上海", "precondition")
-        RemovedWords.save(["[", "'t", "上海"])
+        XCTAssertEqual(offered("bazhuozicayixia").first, "把桌子擦一下", "precondition")
+        RemovedWords.save(["[", "'t", "上海", "把"])
         RimeRuntime.redeployIfNeeded()
         XCTAssertFalse(offered("womenmingtianqushanghai").first?.contains("上海") ?? true)
+        XCTAssertFalse(offered("bazhuozicayixia").first?.contains("把") ?? true)
         XCTAssertEqual(offered("yuanshen").first, "原神", "no longer removed")
         RemovedWords.save(RemovedWords.defaults)
         RimeRuntime.redeployIfNeeded()
     }
 
-    /// rime-ice's A–Z each sit alone under their code. With a removed "L" deployed as
-    /// `dictionary_exclude`, librime 1.17 emptied that group and crashed on Shift+L E D.
+    /// rime-ice's A–Z each sit alone under their code, and so do 给, 您 and 能. With a removed
+    /// "L" deployed as `dictionary_exclude`, librime 1.17 emptied that group and crashed on
+    /// Shift+L E D.
     func testRemovedSingleLettersKeepLibrimeAlive() {
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init).forEach(RemovedWords.add)
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ给您能".map(String.init).forEach(RemovedWords.add)
         RimeRuntime.redeployIfNeeded()
-        for word in ["LED", "DNA", "USB"] {
+        for word in ["LED", "DNA", "USB", "gei", "nin", "neng"] {
             var state = type(word)
             // The last page is where every translation has been drained.
             for _ in 0..<200 where state?.page.hasNext == true { state = press(Keysym.pageDown) }

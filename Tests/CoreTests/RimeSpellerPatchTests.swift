@@ -78,7 +78,6 @@ final class RimeSpellerPatchTests: XCTestCase {
         XCTAssertTrue(write(["原神"]))
         XCTAssertFalse(write(["原神"]))
         XCTAssertTrue(write(["原神", "海狗"]))
-        XCTAssertFalse(write(["原神", "海狗", "给"]), "one character never reaches the patch")
     }
 
     /// librime notices a change by its whole-second modification time.
@@ -124,8 +123,11 @@ final class RimeSpellerPatchTests: XCTestCase {
     func testRemovedWordsBecomeTheDictionaryExcludeList() throws {
         XCTAssertTrue(try write(removed: ["L", "无双铭文", "给", "DC", "🙅‍♂️"]).contains("""
               "translator/dictionary_exclude":
+                - "L"
                 - "无双铭文"
+                - "给"
                 - "DC"
+                - "🙅‍♂️"
             # HAL speller rules end
             """))
     }

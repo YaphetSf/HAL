@@ -1,8 +1,8 @@
 import Foundation
 
 /// The words the user took out of the candidate list (D29), oldest first. InputSession hides
-/// them, and the patch writer hands the multi-character ones to librime as
-/// `translator/dictionary_exclude` so they stay out of sentences too.
+/// them, and the patch writer hands them to librime as `translator/dictionary_exclude` so they
+/// stay out of sentences too.
 ///
 /// Unlike Settings.json this file has two writers: the input method adds a word on ⌘⇧⌫
 /// and the control center restores one. Both re-read the file right before writing, so
