@@ -26,6 +26,8 @@ final class RimeEngineTests: XCTestCase {
     }
 
     override class func tearDown() {
+        // Without this librime 1.19 crashes the test process on its way out (D13).
+        RimeRuntime.stop()
         SettingsStore.directoryOverride = nil
         try? FileManager.default.removeItem(at: userDirectory)
         super.tearDown()
