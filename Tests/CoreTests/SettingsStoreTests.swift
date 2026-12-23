@@ -68,4 +68,24 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(SettingsStore.load(), UserSettings(),
                        "the override switch must not serve the previous directory's cache")
     }
+
+    func testFunctionKeysRoundTripAsSortedNumbers() throws {
+        SettingsStore.saveFunctionKeys([.f12, .f5])
+
+        XCTAssertEqual(SettingsStore.load().functionKeys, [.f5, .f12])
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        XCTAssertEqual(json?["functionKeys"] as? [Int], [5, 12])
+    }
+
+    func testFunctionKeysDefaultToNone() throws {
+        try Data(#"{"candidatePageSize":7}"#.utf8).write(to: settingsURL)
+
+        XCTAssertEqual(SettingsStore.load().functionKeys, [])
+    }
+
+    func testOutOfRangeFunctionKeyDropsAlone() throws {
+        try Data(#"{"functionKeys":[5,13,0]}"#.utf8).write(to: settingsURL)
+
+        XCTAssertEqual(SettingsStore.load().functionKeys, [.f5])
+    }
 }

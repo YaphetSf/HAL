@@ -7,7 +7,7 @@ DEST="$HOME/Library/Input Methods/$APP_NAME.app"
 
 killall -q "$APP_NAME" 2>/dev/null || true
 
-# HAL remaps Caps Lock to F18 while it runs; hand the key back even if it was killed hard.
+# HAL owns the system key mapping while it runs (D30); hand the keys back even if it was killed hard.
 hidutil property --set '{"UserKeyMapping":[]}' >/dev/null 2>&1 || true
 
 if [ -d "$DEST" ]; then

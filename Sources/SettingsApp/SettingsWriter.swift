@@ -67,6 +67,16 @@ extension SettingsStore {
         save(settings)
     }
 
+    /// The input method owns the system key mapping (D30); the notification tells it to
+    /// rewrite the table from what was just saved.
+    static func saveFunctionKeys(_ keys: Set<TopRowKey>) {
+        var settings = load()
+        settings.functionKeys = keys
+        save(settings)
+        DistributedNotificationCenter.default().postNotificationName(
+            KeyMapping.changedNotification, object: nil, deliverImmediately: true)
+    }
+
     private static func save(_ settings: UserSettings) {
         do {
             let data = try JSONEncoder().encode(settings)

@@ -77,6 +77,8 @@ struct UserSettings: Codable, Equatable {
     var switchAnimation: SwitchAnimationChoice
     /// AI-edit provider and its endpoint configuration (D28).
     var aiEdit: AIEditSettings
+    /// Top-row keys that send their plain F-key instead of their system function (D30).
+    var functionKeys: Set<TopRowKey>
 
     init(candidateColorScheme: CandidateColorScheme = .mono,
          customColorSchemes: [CustomColorScheme] = [],
@@ -87,7 +89,8 @@ struct UserSettings: Codable, Equatable {
          asciiPhrases: [String] = UserSettings.defaultAsciiPhrases,
          weightedCandidates: [WeightRule] = [],
          switchAnimation: SwitchAnimationChoice = .miku,
-         aiEdit: AIEditSettings = AIEditSettings()) {
+         aiEdit: AIEditSettings = AIEditSettings(),
+         functionKeys: Set<TopRowKey> = []) {
         self.candidateColorScheme = candidateColorScheme
         self.customColorSchemes = customColorSchemes
         self.englishCompletionDelay = Self.clamp(englishCompletionDelay)
@@ -98,6 +101,7 @@ struct UserSettings: Codable, Equatable {
         self.weightedCandidates = weightedCandidates
         self.switchAnimation = switchAnimation
         self.aiEdit = aiEdit
+        self.functionKeys = functionKeys
     }
 
     init(from decoder: Decoder) throws {
@@ -132,6 +136,9 @@ struct UserSettings: Codable, Equatable {
                                                     forKey: .switchAnimation)) ?? .miku
         aiEdit = (try? values.decodeIfPresent(AIEditSettings.self,
                                                  forKey: .aiEdit)) ?? AIEditSettings()
+        // Stored as F-key numbers; one hand-edited out of range drops alone.
+        let functionKeyNumbers = (try? values.decodeIfPresent([Int].self, forKey: .functionKeys)) ?? []
+        functionKeys = Set(functionKeyNumbers.compactMap(TopRowKey.init(rawValue:)))
     }
 
     /// `fuzzyDinToDing` exists only so pre-2026-08-26 Settings.json still decodes; it is
@@ -148,6 +155,7 @@ struct UserSettings: Codable, Equatable {
         try container.encode(weightedCandidates, forKey: .weightedCandidates)
         try container.encode(switchAnimation, forKey: .switchAnimation)
         try container.encode(aiEdit, forKey: .aiEdit)
+        try container.encode(functionKeys.sorted().map(\.rawValue), forKey: .functionKeys)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -161,6 +169,7 @@ struct UserSettings: Codable, Equatable {
         case weightedCandidates
         case switchAnimation
         case aiEdit
+        case functionKeys
         case fuzzyDinToDing
     }
 

@@ -18,6 +18,8 @@
   dictionary as you type; **`EN`** is a plain passthrough.
 - **⌘ ⇧ ⌫ on a highlighted candidate** removes it for good; HAL → Weights lists
   every removed word and restores any of them.
+- **Top-row keys as plain F-keys**: HAL → Keys turns Dictation, Spotlight or any other
+  top-row key into its F-key, free for your own shortcuts.
 - **Fuzzy Pinyin rules you write yourself** — custom map fuzzy Pinyin or any input to any syllable,
 
 ## Requirements

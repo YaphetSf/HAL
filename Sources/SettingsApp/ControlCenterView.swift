@@ -2,7 +2,8 @@ import Carbon.HIToolbox
 import SwiftUI
 
 /// Root of HAL's control center: ambient canvas, a floating glass sidebar, and a floating
-/// content pane. Page set: Home / Appearance / Fuzzy / Weights / English / About (D21, D23, M8).
+/// content pane. Page set: Home / Appearance / Fuzzy / Weights / English / AI Editing / Keys /
+/// About (D21, D23, D30, M8).
 struct ControlCenterView: View {
     enum Destination: String, CaseIterable, Identifiable {
         case home
@@ -11,6 +12,7 @@ struct ControlCenterView: View {
         case weights
         case english
         case aiEdit
+        case keys
         case about
 
         var id: Self { self }
@@ -23,6 +25,7 @@ struct ControlCenterView: View {
             case .weights: "Weights"
             case .english: "EN+"
             case .aiEdit: "AI Editing"
+            case .keys: "Keys"
             case .about: "About"
             }
         }
@@ -35,6 +38,7 @@ struct ControlCenterView: View {
             case .weights: "arrow.up.arrow.down"
             case .english: "text.bubble"
             case .aiEdit: "arrow.2.squarepath"
+            case .keys: "keyboard"
             case .about: "info.circle"
             }
         }
@@ -81,6 +85,7 @@ struct ControlCenterView: View {
             case .weights: WeightsSettingsView(scheme: scheme)
             case .english: EnglishSettingsView(scheme: scheme)
             case .aiEdit: AIEditSettingsView(scheme: scheme)
+            case .keys: KeysSettingsView(scheme: scheme)
             case .about: AboutView(scheme: scheme)
             }
         }
