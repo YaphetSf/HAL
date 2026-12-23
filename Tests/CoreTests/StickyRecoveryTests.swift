@@ -96,6 +96,15 @@ final class StickyRecoveryTests: XCTestCase {
         XCTAssertTrue(policy.isPushedOut(on: abc))
     }
 
+    /// Started behind the lock screen, HAL finds the layout of its password field.
+    func testAStartBehindTheLockScreenDoesNotForgetHAL() {
+        var policy = StickyRecovery(fallback: abc)
+        policy.screenLocked()
+        policy.userChoseAnotherSource()
+        policy.screenUnlocked()
+        XCTAssertTrue(policy.isPushedOut(on: abc))
+    }
+
     func testLockingAfterChoosingAnotherSourceLeavesItAlone() {
         var policy = StickyRecovery()
         policy.halBecameCurrent(at: 0, fallback: abc)

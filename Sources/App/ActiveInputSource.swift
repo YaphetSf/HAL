@@ -43,6 +43,8 @@ enum ActiveInputSource {
     static func start() {
         MainActor.assumeIsolated {
             policy = StickyRecovery(fallback: UserDefaults.standard.string(forKey: fallbackKey))
+            // An update can start HAL behind the lock screen, after the notification.
+            if consoleSession?["CGSSessionScreenIsLocked"] as? Bool == true { policy.screenLocked() }
             startOver(trigger: "launch")
         }
         DistributedNotificationCenter.default().addObserver(
@@ -156,7 +158,7 @@ enum ActiveInputSource {
     @MainActor
     private static func userChoseAnotherSource() {
         policy.userChoseAnotherSource()
-        UserDefaults.standard.removeObject(forKey: fallbackKey)
+        UserDefaults.standard.set(policy.fallback, forKey: fallbackKey)
     }
 
     /// The fallback is read now because it cannot be read later: selecting any ASCII-capable
@@ -321,16 +323,18 @@ enum ActiveInputSource {
         ModeState.shared.secureInputHolder = nil
     }
 
-    /// WindowServer publishes the holder in this user's session entry on the IORegistry
-    /// root; there is no public API for it.
     private static func secureInputHolderPID() -> pid_t? {
+        (consoleSession?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value
+    }
+
+    /// WindowServer keeps an entry for this user's session on the IORegistry root. There is
+    /// no public API for what HAL reads from it.
+    private static var consoleSession: [String: Any]? {
         let root = IORegistryGetRootEntry(kIOMainPortDefault)
         defer { IOObjectRelease(root) }
-        guard let users = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?
+        let users = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?
             .takeRetainedValue() as? [[String: Any]]
-        else { return nil }
-        let session = users.first { $0["kCGSSessionUserIDKey"] as? uid_t == getuid() }
-        return (session?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value
+        return users?.first { $0["kCGSSessionUserIDKey"] as? uid_t == getuid() }
     }
 
     /// The client HAL was just activated in, if that was moments ago; otherwise the

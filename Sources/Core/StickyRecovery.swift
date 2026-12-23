@@ -42,6 +42,7 @@ struct StickyRecovery {
     }
 
     mutating func userChoseAnotherSource() {
+        guard !isScreenLocked else { return }
         fallback = nil
     }
 
