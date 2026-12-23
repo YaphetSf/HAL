@@ -38,5 +38,5 @@ snapshot (D12).
 
 ## Licences (D20)
 
-librime is BSD-3-Clause, rime-ice is GPL-3.0. Personal use only, no distribution — revisit
-D20 before that changes.
+librime is BSD-3-Clause, rime-ice is GPL-3.0. Both ship inside HAL's DMG, and whoever has the
+DMG must be able to get this source: the public repository is how (D20).

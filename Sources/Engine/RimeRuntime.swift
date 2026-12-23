@@ -19,8 +19,8 @@ private let notificationHandler: RimeNotificationHandler = { _, _, messageType, 
     log.info("rime \(type, privacy: .public)=\(value, privacy: .public)")
 }
 
-/// The one librime instance in the process: setup, first-run deployment, teardown.
-/// Sessions live in `RimeEngine`, one per input controller.
+/// The one librime instance in the process: setup, deployment, teardown. The session lives in
+/// `RimeEngine`.
 enum RimeRuntime {
     /// nil until `start` succeeds. A copy of librime's function-pointer table.
     ///
@@ -31,6 +31,8 @@ enum RimeRuntime {
     /// Strings handed to librime must outlive the call; the runtime is process-wide, so
     /// these are simply never freed.
     nonisolated(unsafe) private static var ownedCStrings: [UnsafeMutablePointer<CChar>] = []
+
+    nonisolated(unsafe) private static var userDirectory: URL?
 
     /// Deploys synchronously on first run (D7): a few seconds once, in exchange for the
     /// simplest possible state model.
@@ -72,7 +74,22 @@ enum RimeRuntime {
             table.join_maintenance_thread()
         }
         api = table
+        userDirectory = userDataDir
         log.info("librime ready shared=\(sharedDataDir.path, privacy: .public) user=\(userDataDir.path, privacy: .public)")
+    }
+
+    /// Rebuilds the schema in place when the settings or the removed words call for a
+    /// different patch (D33). It blocks for about 0.15 s and drops every session, so it is
+    /// only for moments nobody is composing.
+    static func redeployIfNeeded() {
+        guard let api, let userDirectory,
+              RimeSpellerPatch.write(settings: SettingsStore.load(),
+                                     removedWords: RemovedWords.load(), in: userDirectory)
+        else { return }
+        // A live session would keep the old schema in librime's config cache.
+        api.cleanup_all_sessions()
+        if api.start_maintenance(1) != 0 { api.join_maintenance_thread() }
+        log.info("schema rebuilt in place")
     }
 
     static func stop() {
@@ -86,12 +103,7 @@ enum RimeRuntime {
     /// never overwritten: everything in here is the user's to edit (D12).
     private static func prepareUserDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        let settings = SettingsStore.load()
-        RimeSpellerPatch.write(rules: settings.spellerRules,
-                               asciiPhrases: settings.asciiPhrases,
-                               pageSize: settings.candidatePageSize,
-                               removedWords: RemovedWords.load(),
-                               in: url)
+        RimeSpellerPatch.write(settings: SettingsStore.load(), removedWords: RemovedWords.load(), in: url)
         let patch = url.appendingPathComponent("default.custom.yaml")
         guard !FileManager.default.fileExists(atPath: patch.path) else { return }
         try """

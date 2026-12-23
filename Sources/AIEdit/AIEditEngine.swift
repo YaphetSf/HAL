@@ -1,187 +1,253 @@
 import Foundation
 import FoundationModels
 
-/// Text-in, text-out edit engine. Providers differ only in how they produce the
-/// string; the interaction (panel, cancellation, error surface) is backend-agnostic.
+/// Text in, text out. Providers differ only in how they produce the string; the panel,
+/// cancelling and the timeout are the same for all of them.
 protocol AIEditEngine: Sendable {
-    func edit(instructions: String, text: String) async throws -> String
+    /// Called when the panel opens, while the user is still choosing.
+    func prepare()
+    /// Yields everything written so far each time there is more of it. It ends only after a
+    /// complete reply; one that was cut short is an error, because it would delete the rest
+    /// of the user's text.
+    func edit(_ request: AIEditRequest) -> AsyncThrowingStream<String, Error>
 }
 
-enum AIEditError: LocalizedError {
-    case modelUnavailable(String)
-    case invalidEndpoint(String)
-    case network(String)
-    case httpStatus(Int, String)
-    case emptyResponse
-    case malformedResponse(String)
+extension AIEditEngine {
+    func prepare() {}
+}
+
+/// Every way an edit can end without a result, in the words the panel shows.
+enum AIEditError: LocalizedError, Equatable {
+    case nothingSelected
+    case selectionTooLong(Int)
+    case selectionNotShared
+    case selectionChanged
+    case attachmentDropped
+    case noEndpoint
+    case unreachable(String)
+    case server(status: Int, String)
+    case noAnswer(seconds: Int)
+    case cutShort
+    case onlyThinking
+    case emptyReply
+    case declined
+    case model(String)
 
     var errorDescription: String? {
         switch self {
-        case .modelUnavailable(let message): message
-        case .invalidEndpoint(let detail): "AI Editing endpoint is not configured: \(detail)"
-        case .network(let detail): "AI Editing endpoint is unreachable: \(detail)"
-        case .httpStatus(let status, let body): "AI Editing endpoint returned HTTP \(status): \(body)"
-        case .emptyResponse: "The AI Editing provider returned an empty result."
-        case .malformedResponse(let detail): "AI Editing endpoint response was malformed: \(detail)"
+        case .nothingSelected: "No text selected"
+        case .selectionTooLong(let length):
+            "\(length.formatted()) characters selected, the limit is \(AIEditSnapshot.limit.formatted())"
+        case .selectionNotShared: "This app does not share its selection"
+        case .selectionChanged: "The selection changed, so nothing was replaced"
+        case .attachmentDropped: "The result would delete an image"
+        case .noEndpoint: "Set the server address in HAL, AI editing"
+        case .unreachable(let reason): "The server cannot be reached: \(reason)"
+        case .server(let status, let message): "Server error \(status)" + (message.isEmpty ? "" : ": \(message)")
+        case .noAnswer(let seconds): "No answer in \(seconds) s"
+        case .cutShort: "The model stopped before the end"
+        case .onlyThinking: "The model only returned its thinking. Turn thinking off on the server"
+        case .emptyReply: "The model returned nothing"
+        case .declined: "The model declined this text"
+        case .model(let message): message
         }
     }
 }
 
-/// Apple's zero-download model with structured output.
+/// Picks the replacement out of a model's reply, finished or still being written.
+enum AIEditReply {
+    static func replacement(in reply: String) -> String {
+        var text = reply[...].trimmingPrefix(while: \.isWhitespace)
+        if text.hasPrefix("<think>") {
+            guard let end = text.firstRange(of: "</think>") else { return "" }
+            text = text[end.upperBound...].trimmingPrefix(while: \.isWhitespace)
+        }
+        // Some models hand the wrapping of the request back along with the text.
+        if text.hasPrefix("<selected_text>") { text = text.dropFirst("<selected_text>".count) }
+        let result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.hasSuffix("</selected_text>") else { return result }
+        return result.dropLast("</selected_text>".count).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - Apple Intelligence
+
+/// Apple's on-device model. It writes a plain string rather than a structure, because the
+/// permissive guardrails only cover those, and a text to proofread may well contain swearing.
 struct AppleEditEngine: AIEditEngine {
-    @Generable(description: "Text ready to replace the user's selected text")
-    struct Output {
-        @Guide(description: "Replacement text only; no label, explanation, quotation marks, or markdown fence")
-        var text: String
+    private static var model: SystemLanguageModel {
+        SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
     }
 
-    func edit(instructions: String, text: String) async throws -> String {
-        let model = SystemLanguageModel(useCase: .general,
-                                        guardrails: .permissiveContentTransformations)
-        guard case .available = model.availability else {
-            throw AIEditError.modelUnavailable(Self.unavailabilityMessage(model.availability))
+    func prepare() {
+        LanguageModelSession(model: Self.model).prewarm()
+    }
+
+    func edit(_ request: AIEditRequest) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let model = Self.model
+                    if case .unavailable(let reason) = model.availability {
+                        throw AIEditError.model(Self.explanation(reason))
+                    }
+                    let session = LanguageModelSession(model: model, instructions: request.instructions)
+                    let options = GenerationOptions(samplingMode: .greedy)
+                    for try await snapshot in session.streamResponse(to: request.message, options: options) {
+                        continuation.yield(snapshot.content)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: Self.readable(error))
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
         }
-        let session = LanguageModelSession(model: model, instructions: instructions)
-        let response = try await session.respond(
-            to: "Transform the following selected text:\n\n\(text)",
-            generating: Output.self
-        )
-        guard !response.content.text.isEmpty else { throw AIEditError.emptyResponse }
-        return response.content.text
     }
 
-    private static func unavailabilityMessage(_ availability: SystemLanguageModel.Availability) -> String {
-        switch availability {
-        case .available: "The on-device language model is available."
-        case .unavailable(.deviceNotEligible): "This Mac cannot run the Apple on-device language model."
-        case .unavailable(.appleIntelligenceNotEnabled): "Turn on Apple Intelligence in System Settings, then try again."
-        case .unavailable(.modelNotReady): "The on-device language model is still downloading. Try again later."
-        @unknown default: "The on-device language model is unavailable."
+    private static func explanation(_ reason: SystemLanguageModel.Availability.UnavailableReason) -> String {
+        switch reason {
+        case .deviceNotEligible: "This Mac cannot run Apple Intelligence"
+        case .appleIntelligenceNotEnabled: "Turn on Apple Intelligence in System Settings"
+        case .modelNotReady: "Apple Intelligence is still downloading"
+        @unknown default: "Apple Intelligence is not available"
+        }
+    }
+
+    private static func readable(_ error: Error) -> Error {
+        if #available(macOS 27.0, *), let error = error as? LanguageModelError {
+            return switch error {
+            case .guardrailViolation, .refusal: AIEditError.declined
+            case .contextSizeExceeded: AIEditError.cutShort
+            default: AIEditError.model(error.localizedDescription)
+            }
+        }
+        return switch error {
+        case LanguageModelSession.GenerationError.guardrailViolation,
+             LanguageModelSession.GenerationError.refusal: AIEditError.declined
+        case LanguageModelSession.GenerationError.exceededContextWindowSize: AIEditError.cutShort
+        case is AIEditError, is CancellationError: error
+        default: AIEditError.model(error.localizedDescription)
         }
     }
 }
 
-/// Talks to any OpenAI-compatible `/v1/chat/completions` server: mlx_lm.server,
-/// LM Studio, Ollama, llama.cpp — including a resident server on another machine.
+// MARK: - A server of the user's own
+
+/// Any server that speaks OpenAI's chat completions: mlx_lm.server, LM Studio, Ollama,
+/// llama.cpp, on this Mac or on another machine.
 struct OpenAICompatibleEditEngine: AIEditEngine {
-    let settings: AIEditSettings
-    /// Injectable so tests can serve recorded responses through a URLProtocol stub
-    /// instead of the network.
+    let endpoint: URL?
+    /// Injectable so tests can serve recorded replies through a URLProtocol stub.
     var urlSession: URLSession = .shared
 
-    struct Request: Encodable {
+    /// No model name: several servers (mlx_lm.server among them) take it as "load this
+    /// model" and would go looking for it. Which model answers is the operator's business.
+    private struct Body: Encodable {
         struct Message: Encodable {
             let role: String
             let content: String
         }
 
-        enum CodingKeys: String, CodingKey {
-            case messages, temperature, stream
-            case maxTokens = "max_tokens"
-        }
-
         let messages: [Message]
         let temperature = 0.0
-        let stream = false
-        let maxTokens = 512
-
-        init(messages: [Message]) {
-            self.messages = messages
-        }
-
-        /// The model field is omitted entirely: several OpenAI-compatible servers
-        /// (mlx_lm.server among them) treat it as "load this model" rather than
-        /// "route to this deployment", so any value we sent could start a bogus
-        /// remote fetch. Which model serves the endpoint is the operator's business.
-        func encode(to encoder: Encoder) throws {
-            var container = encoder.container(keyedBy: CodingKeys.self)
-            try container.encode(messages, forKey: .messages)
-            try container.encode(temperature, forKey: .temperature)
-            try container.encode(stream, forKey: .stream)
-            try container.encode(maxTokens, forKey: .maxTokens)
-        }
+        let stream = true
+        /// Left out, mlx_lm.server stops at 512, in the middle of a long Chinese paragraph.
+        let max_tokens: Int
     }
 
-    struct Response: Decodable {
+    private struct Chunk: Decodable {
         struct Choice: Decodable {
-            struct Message: Decodable {
+            struct Delta: Decodable {
                 let content: String?
+                let reasoning: String?
+                let reasoning_content: String?
             }
 
-            let message: Message
+            let delta: Delta?
+            let finish_reason: String?
         }
 
         let choices: [Choice]
     }
 
-    func edit(instructions: String, text: String) async throws -> String {
-        try await withTimeoutOrThrow {
-            try await requestOnce(instructions: instructions, text: text)
-        }
-    }
-
-    private func requestOnce(instructions: String, text: String) async throws -> String {
-        guard settings.isEndpointConfigured, let url = URL(string: settings.endpointURL) else {
-            throw AIEditError.invalidEndpoint("set an http(s) chat-completions URL in AI Editing settings")
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = settings.timeout
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(Request(
-            messages: [.init(role: "system", content: instructions),
-                       .init(role: "user", content: text)]
-        ))
-
-        let data: Data
-        let urlResponse: URLResponse
-        do {
-            (data, urlResponse) = try await urlSession.data(for: request)
-        } catch let error as URLError {
-            throw AIEditError.network(error.localizedDescription)
-        } catch {
-            throw AIEditError.network(error.localizedDescription)
-        }
-        guard let http = urlResponse as? HTTPURLResponse else {
-            throw AIEditError.network("no HTTP response")
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw AIEditError.httpStatus(http.statusCode, String(data: data.prefix(200), encoding: .utf8) ?? "")
-        }
-
-        let payload: Response
-        do {
-            payload = try JSONDecoder().decode(Response.self, from: data)
-        } catch {
-            throw AIEditError.malformedResponse(error.localizedDescription)
-        }
-        let content = payload.choices.first?.message.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !content.isEmpty else { throw AIEditError.emptyResponse }
-        return content
-    }
-
-    /// URLRequest's timeoutInterval only bounds idle socket time; a wall-clock cap
-    /// bounds the whole call so the panel can never park past the user's patience.
-    private func withTimeoutOrThrow(_ operation: @escaping @Sendable () async throws -> String) async throws -> String {
-        try await withThrowingTaskGroup(of: String.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(for: .seconds(self.settings.timeout))
-                throw AIEditError.network("timed out after \(Int(self.settings.timeout)) s")
+    func edit(_ request: AIEditRequest) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    try await stream(request) { continuation.yield($0) }
+                    continuation.finish()
+                } catch let error as URLError {
+                    continuation.finish(throwing: error.code == .cancelled
+                        ? CancellationError() : AIEditError.unreachable(error.localizedDescription))
+                } catch {
+                    continuation.finish(throwing: error)
+                }
             }
-            let result = try await group.next()!
-            group.cancelAll()
-            return result
+            continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    private func stream(_ edit: AIEditRequest, yield: (String) -> Void) async throws {
+        guard let endpoint else { throw AIEditError.noEndpoint }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(
+            messages: [.init(role: "system", content: edit.instructions),
+                       .init(role: "user", content: edit.message)],
+            max_tokens: max(256, 2 * edit.message.utf16.count)))
+
+        let (bytes, response) = try await urlSession.bytes(for: request)
+        if let status = (response as? HTTPURLResponse)?.statusCode, !(200..<300).contains(status) {
+            var body = Data()
+            for try await byte in bytes.prefix(4096) { body.append(byte) }
+            throw AIEditError.server(status: status, Self.message(in: body))
+        }
+
+        var reply = ""
+        var hasThought = false
+        var isComplete = false
+        // Server-sent events: `data:` carries a chunk, `:` starts a keep-alive comment.
+        for try await line in bytes.lines where line.hasPrefix("data:") {
+            let data = line.dropFirst("data:".count).drop(while: \.isWhitespace)
+            if data == "[DONE]" {
+                isComplete = true
+                break
+            }
+            guard let choice = try JSONDecoder().decode(Chunk.self, from: Data(data.utf8)).choices.first
+            else { continue }
+            if let content = choice.delta?.content, !content.isEmpty {
+                reply += content
+                yield(reply)
+            } else if choice.delta?.reasoning ?? choice.delta?.reasoning_content != nil {
+                hasThought = true
+            }
+            if choice.finish_reason == "length" { throw hasThought && reply.isEmpty ? AIEditError.onlyThinking : .cutShort }
+            if choice.finish_reason != nil { isComplete = true }
+        }
+        guard isComplete else { throw AIEditError.cutShort }
+        if reply.isEmpty { throw hasThought ? AIEditError.onlyThinking : .emptyReply }
+    }
+
+    /// The server's own words, from whichever field it keeps them in.
+    private static func message(in body: Data) -> String {
+        let text = String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            return String(text.prefix(120))
+        }
+        let error = json["error"] as? [String: Any]
+        return [error?["message"], json["error"], json["message"], json["detail"]]
+            .lazy.compactMap { $0 as? String }.first ?? String(text.prefix(120))
     }
 }
 
-/// Builds the engine for the provider selected in AI Editing settings.
+/// Builds the engine for the provider selected in AI editing settings.
 enum AIEditEngineFactory {
     static func active(settings: AIEditSettings) -> any AIEditEngine {
         switch settings.provider {
-        case .appleOnDevice: return AppleEditEngine()
-        case .openAICompatible: return OpenAICompatibleEditEngine(settings: settings)
+        case .appleOnDevice: AppleEditEngine()
+        case .openAICompatible: OpenAICompatibleEditEngine(endpoint: settings.endpoint)
         }
     }
 }

@@ -1,34 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// The semantic result of a mode switch. Deliberately knows nothing about the skin below
-/// it (D24), so a future visual direction does not leak back into InputController.
-enum SwitchAnimationMode: Equatable, Sendable {
-    case chinese
-    case english
-    case englishAssist
-}
-
-/// The small, stable payload that crosses from panel infrastructure into the skin. `id`
-/// makes repeated switches to the same mode replay the one-shot animation.
-struct SwitchAnimationPresentation: Equatable, Sendable {
-    let id: UInt
-    let mode: SwitchAnimationMode
-    let scheme: CandidateColorScheme
-}
-
-/// The whole D24/D26 visual: appearance, animation, duration, canvas, and caret anchoring
-/// live in this one file, so replacing HAL's visual language means replacing this file and
-/// nothing else. The stamp shows the user's artwork in the middle — the tennis ball is only
-/// the default one — with the mode badge pinned to its top-right corner (D26).
+/// The stamp (D26): the chosen artwork on a glass plate, with the mode badge pinned to its
+/// top-right corner. Appearance, animation, duration, canvas and caret anchoring all live in
+/// this one file.
 struct SwitchAnimationEffect: View {
-    /// Infrastructure reads these two values, but owns neither.
-    /// Room for the plate, the badge hanging off its corner, and both their shadows.
-    static let canvasSize = CGSize(width: 148, height: 120)
-    static let visibilityDuration: TimeInterval = 0.92
+    /// Room for the plate, the badge hanging off its corner, and the glow around both.
+    static let canvasSize = CGSize(width: 160, height: 136)
+    /// A little longer than the keyframes below.
+    static let visibilityDuration: TimeInterval = 1
 
     let presentation: SwitchAnimationPresentation
-    /// nil is the built-in ball: the user has no artwork, or theirs stopped loading (D26).
+    /// nil when the user's own artwork stopped loading; a plain ball stands in for it.
     let artwork: NSImage?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -42,8 +25,8 @@ struct SwitchAnimationEffect: View {
     /// Centers the stamp on the caret and drops it just below the input line, mirroring
     /// above when the bottom edge is in the way. Clamped so it never leaves the screen.
     static func origin(for caret: CGRect, in visibleFrame: CGRect) -> CGPoint {
-        let below = caret.minY - Metrics.caretGap - canvasSize.height
-        let y = below >= visibleFrame.minY ? below : caret.maxY + Metrics.caretGap
+        let below = caret.minY - canvasSize.height
+        let y = below >= visibleFrame.minY ? below : caret.maxY
         let proposed = CGPoint(x: caret.minX - canvasSize.width / 2, y: y)
         return CGPoint(
             x: min(max(proposed.x, visibleFrame.minX),
@@ -57,11 +40,8 @@ struct SwitchAnimationEffect: View {
 private enum Metrics {
     static let plate: CGFloat = 84
     static let artwork: CGFloat = 58
-    /// The built-in ball stays the small mark it has always been, rather than being blown
-    /// up to fill the plate like a piece of artwork.
     static let ball: CGFloat = 34
     static let corner: CGFloat = 22
-    static let caretGap: CGFloat = 8
     static let badgeOffset = CGSize(width: 11, height: -9)
 }
 
@@ -85,41 +65,49 @@ private struct StampEffect: View {
                                motion: reduceMotion ? motion.withoutMotion : motion)
                 }
             } keyframes: { _ in
+                // Every track opens on a fixed pose: by itself the animator goes on from
+                // wherever the last run ended. The badge is the only part that tells the
+                // modes apart, so it is there from the first frame, and a second press only
+                // makes it jump.
+                let from = presentation.isReplay ? StampMotion.settled : StampMotion.start
                 KeyframeTrack(\.plateScale) {
-                    SpringKeyframe(1.06, duration: 0.20)
+                    MoveKeyframe(from.plateScale)
+                    SpringKeyframe(1.06, duration: 0.18)
                     SpringKeyframe(1, duration: 0.14)
                     LinearKeyframe(1, duration: 0.40)
-                    CubicKeyframe(0.96, duration: 0.18)
+                    CubicKeyframe(0.96, duration: 0.20)
                 }
                 KeyframeTrack(\.plateOpacity) {
+                    MoveKeyframe(from.plateOpacity)
                     LinearKeyframe(1, duration: 0.10)
                     LinearKeyframe(1, duration: 0.60)
                     CubicKeyframe(0, duration: 0.22)
                 }
                 KeyframeTrack(\.plateRotation) {
+                    MoveKeyframe(from.plateRotation)
                     SpringKeyframe(1.5, duration: 0.20)
                     SpringKeyframe(0, duration: 0.16)
                     LinearKeyframe(0, duration: 0.56)
                 }
                 KeyframeTrack(\.badgeScale) {
-                    LinearKeyframe(0.7, duration: 0.12)
+                    MoveKeyframe(0.8)
                     SpringKeyframe(1.12, duration: 0.14)
                     SpringKeyframe(1, duration: 0.12)
-                    LinearKeyframe(1, duration: 0.36)
-                    CubicKeyframe(0.96, duration: 0.18)
+                    LinearKeyframe(1, duration: 0.44)
+                    CubicKeyframe(0.96, duration: 0.22)
                 }
                 KeyframeTrack(\.badgeOpacity) {
-                    LinearKeyframe(0, duration: 0.12)
-                    CubicKeyframe(1, duration: 0.10)
-                    LinearKeyframe(1, duration: 0.48)
+                    MoveKeyframe(1)
+                    LinearKeyframe(1, duration: 0.70)
                     CubicKeyframe(0, duration: 0.22)
                 }
                 KeyframeTrack(\.glowScale) {
-                    LinearKeyframe(0.72, duration: 0.04)
-                    CubicKeyframe(1.2, duration: 0.30)
+                    MoveKeyframe(from.glowScale)
+                    CubicKeyframe(1.2, duration: 0.34)
                     LinearKeyframe(1.2, duration: 0.58)
                 }
                 KeyframeTrack(\.glowOpacity) {
+                    MoveKeyframe(from.glowOpacity)
                     LinearKeyframe(0.85, duration: 0.06)
                     CubicKeyframe(0.34, duration: 0.24)
                     LinearKeyframe(0.34, duration: 0.40)
@@ -142,8 +130,11 @@ private struct StampMotion {
     var glowOpacity: CGFloat
 
     static let start = StampMotion(plateScale: 0.62, plateOpacity: 0, plateRotation: -7,
-                                   badgeScale: 0.7, badgeOpacity: 0,
+                                   badgeScale: 0.8, badgeOpacity: 0,
                                    glowScale: 0.72, glowOpacity: 0)
+    static let settled = StampMotion(plateScale: 1, plateOpacity: 1, plateRotation: 0,
+                                     badgeScale: 1, badgeOpacity: 1,
+                                     glowScale: 1.2, glowOpacity: 0.34)
 
     /// Reduce Motion keeps the fade and drops everything that moves (D24).
     var withoutMotion: StampMotion {
@@ -158,9 +149,9 @@ private struct StampFrame: View {
     let artwork: NSImage?
     let motion: StampMotion
 
-    private var accentStart: Color { presentation.scheme.accentStart.feedbackColor }
-    private var accentEnd: Color { presentation.scheme.accentEnd.feedbackColor }
-    private var glow: Color { presentation.scheme.glow.feedbackColor }
+    private var accentStart: Color { presentation.scheme.accentStart.color }
+    private var accentEnd: Color { presentation.scheme.accentEnd.color }
+    private var glow: Color { presentation.scheme.glow.color }
     private var accent: LinearGradient {
         LinearGradient(colors: [accentStart, accentEnd],
                        startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -168,21 +159,22 @@ private struct StampFrame: View {
 
     var body: some View {
         ZStack {
+            // Scaled up to 1.2 it still fades out inside the canvas.
             RadialGradient(colors: [glow.opacity(0.85), glow.opacity(0)],
-                           center: .center, startRadius: 2, endRadius: Metrics.plate * 0.78)
-                .frame(width: Metrics.plate * 1.5, height: Metrics.plate * 1.5)
+                           center: .center, startRadius: 2, endRadius: 56)
+                .frame(width: 112, height: 112)
                 .scaleEffect(motion.glowScale)
                 .opacity(motion.glowOpacity)
             plate
+                .scaleEffect(motion.plateScale)
+                .rotationEffect(.degrees(Double(motion.plateRotation)))
+                .opacity(motion.plateOpacity)
                 .overlay(alignment: .topTrailing) {
                     ModeBadge(mode: presentation.mode, accent: accent, glow: glow)
                         .scaleEffect(motion.badgeScale)
                         .opacity(motion.badgeOpacity)
                         .offset(x: Metrics.badgeOffset.width, y: Metrics.badgeOffset.height)
                 }
-                .scaleEffect(motion.plateScale)
-                .rotationEffect(.degrees(Double(motion.plateRotation)))
-                .opacity(motion.plateOpacity)
         }
         .frame(width: SwitchAnimationEffect.canvasSize.width,
                height: SwitchAnimationEffect.canvasSize.height)
@@ -250,41 +242,19 @@ private struct ModeBadge: View {
     let glow: Color
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         Text(mode.label)
-            .font(.system(size: 12, weight: .heavy, design: .rounded))
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
             .foregroundStyle(.white)
             .padding(.horizontal, 9)
             .frame(height: 23)
             .background {
-                Capsule()
+                shape
                     .fill(.ultraThinMaterial)
-                    .overlay { Capsule().fill(.black.opacity(0.34)) }
-                    .overlay { Capsule().strokeBorder(accent.opacity(0.85), lineWidth: 1) }
+                    .overlay { shape.fill(.black.opacity(0.34)) }
+                    .overlay { shape.strokeBorder(accent.opacity(0.85), lineWidth: 1) }
             }
             .compositingGroup()
             .shadow(color: glow.opacity(0.75), radius: 8)
-    }
-}
-
-private extension SwitchAnimationMode {
-    var label: String {
-        switch self {
-        case .chinese: return "中"
-        case .english: return "EN"
-        case .englishAssist: return "EN+"
-        }
-    }
-
-    var ballSymbol: String {
-        switch self {
-        case .chinese: return "tennisball.fill"
-        case .english, .englishAssist: return "tennisball"
-        }
-    }
-}
-
-private extension RGB {
-    var feedbackColor: Color {
-        Color(red: red, green: green, blue: blue)
     }
 }

@@ -20,38 +20,47 @@ private let log = Logger(subsystem: "com.hal.inputmethod", category: "imk")
 /// `MainActor.assumeIsolated` hops are the AppKit-bound panel calls, which capture nothing
 /// but Sendable values.
 final class InputController: IMKInputController {
-    private var session: InputSession?
-    private var englishProfile: EnglishProfile = .direct
-    private let englishCompletion = EnglishCompletionSession()
-    private var englishSuggestionVisible = false
+    /// One for the whole input method (D32): IMK makes a controller per text field, but only
+    /// the field with the keyboard can be composing.
+    nonisolated(unsafe) private static let session = InputSession(engine: RimeEngine.shared,
+                                                                  wordsDidChange: EngineRefresh.wordsDidChange)
+    /// The controller whose client the composition, or the EN+ suggestion, is in.
+    nonisolated(unsafe) private static weak var current: InputController?
+    /// What the candidate window shows next, once `handle` has returned.
+    nonisolated(unsafe) private static var pendingState: EngineState?
+
+    /// English/Chinese is one setting for the whole input method, not one per client: a
+    /// per-client flag would silently fall back to Chinese in every new text field.
+    nonisolated(unsafe) private static var isAsciiMode = false
+
     /// Static so the isolation hop in `menu()` captures no `self`; only one input method
     /// menu can be open at a time anyway.
     nonisolated(unsafe) private static var modeMenu: NSMenu?
 
-    /// English/Chinese is one setting for the whole input method, not one per client: IMK
-    /// hands each text field its own controller, and a per-client flag would silently fall
-    /// back to Chinese every time a new one appeared.
-    nonisolated(unsafe) private static var isAsciiMode = false
+    /// A composition the next client cut short before this one was told to let go of it.
+    private var leftover: EngineState?
+
+    private var englishProfile: EnglishProfile = .direct
+    private let englishCompletion = EnglishCompletionSession()
+    private var englishSuggestionVisible = false
 
     /// IMK's "leave the document alone" marker for both range arguments.
     private static let noRange = NSRange(location: NSNotFound, length: 0)
-    /// Caps the selection so the request stays inside the on-device model's context
-    /// window while still covering paragraphs rather than only individual words.
-    private static let aiEditMaximumLength = 1_500
 
-    /// The menu behind the input method's own icon, showing the same flag the menu bar item
-    /// shows. Reading it back out of librime instead would be a second answer to the same
-    /// question, and the two would eventually disagree.
+    static var isComposing: Bool { session.isComposing }
+
+    /// The menu behind the input method's own icon, showing the same mode the menu bar item
+    /// shows.
     ///
-    /// The menu is built inside the isolation hop and kept in a property rather than
-    /// returned out of it, because NSMenu is not Sendable and so cannot cross.
+    /// It is built inside the isolation hop and kept in a property rather than returned out
+    /// of it, because NSMenu is not Sendable and so cannot cross.
     override func menu() -> NSMenu! {
         let isAscii = Self.isAsciiMode
         let englishProfile = englishProfile
         MainActor.assumeIsolated {
             let menu = Self.modeMenu ?? NSMenu()
             menu.removeAllItems()
-            let title = isAscii ? (englishProfile == .assist ? "English Assist (EN+)" : "English Direct (EN)") : "中文"
+            let title = isAscii ? (englishProfile == .assist ? "EN+" : "EN") : "中文"
             let mode = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             mode.isEnabled = false
             menu.addItem(mode)
@@ -66,14 +75,14 @@ final class InputController: IMKInputController {
         Int(NSEvent.EventTypeMask.keyDown.rawValue)
     }
 
+    // MARK: - Coming and going
+
     override func activateServer(_ sender: Any!) {
         let clientID = Self.clientID(sender)
         log.info("activateServer client=\(clientID, privacy: .public)")
         ActiveInputSource.clientDidActivate(clientID)
-        if session == nil { session = InputSession(engine: RimeEngine()) }
-        session?.setAsciiMode(Self.isAsciiMode)
-        hideAIEdit()
-        resetEnglishCompletion()
+        settleLeftover(client: sender)
+        takeOver()
         publishMode()
     }
 
@@ -81,61 +90,97 @@ final class InputController: IMKInputController {
     /// the text stays in the app we just left and nothing can remove it.
     override func deactivateServer(_ sender: Any!) {
         log.info("deactivateServer client=\(Self.clientID(sender), privacy: .public)")
-        hideAIEdit()
-        resetEnglishCompletion()
-        hideSwitchAnimation()
-        if let state = endComposition() { Self.draw(state, client: sender) }
+        commitComposition(sender)
+        letGo()
     }
 
     /// IMK calls this when the client wants the composition resolved right now, such as on a
     /// click elsewhere in the document.
     override func commitComposition(_ sender: Any!) {
-        hideAIEdit()
+        settleLeftover(client: sender)
+        guard Self.current === self else { return }
+        AIEditClient.close()
         resetEnglishCompletion()
-        if let state = endComposition() { Self.draw(state, client: sender) }
+        finishComposition(client: sender)
     }
 
     override func hidePalettes() {
-        hideAIEdit()
+        guard Self.current === self else { return }
+        AIEditClient.close()
         resetEnglishCompletion()
+        hideCandidates()
         hideSwitchAnimation()
     }
 
+    /// The client may be gone already, so nothing is sent to it.
     override func inputControllerWillClose() {
-        hideAIEdit()
+        letGo()
+    }
+
+    private func letGo() {
+        guard Self.current === self else { return }
+        AIEditClient.close()
         resetEnglishCompletion()
         hideSwitchAnimation()
+        _ = Self.session.finish()
+        hideCandidates()
+        Self.current = nil
     }
+
+    /// IMK does not promise that the last client was deactivated before the next one speaks
+    /// up. Its composition must neither follow the keyboard nor be lost, but it may only be
+    /// drawn from its own controller's callbacks: from here the client could be gone.
+    private func takeOver() {
+        guard Self.current !== self else { return }
+        Self.current?.leftover = Self.session.finish()
+        Self.current?.letGo()
+        Self.current = self
+    }
+
+    private func settleLeftover(client sender: Any!) {
+        guard let state = leftover else { return }
+        leftover = nil
+        if let client = sender as? IMKTextInput { Self.draw(state, client: client) }
+    }
+
+    /// Commits what was typed as it stands (D9).
+    private func finishComposition(client sender: Any!) {
+        guard let state = Self.session.finish() else { return }
+        render(state, client: sender)
+    }
+
+    // MARK: - Keys
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        guard let event else { return false }
-        switch event.type {
-        case .keyDown:
-            // `characters` is only readable on key events; other event types raise (D13).
-            log.info("keyDown code=\(event.keyCode) chars=\(event.characters ?? "", privacy: .public) mods=\(event.modifierFlags.rawValue)")
-            ActiveInputSource.keyDidArrive()
-            if let handled = handleAIEditEvent(event, client: sender) {
-                return handled
-            }
-            if event.keyCode == UInt16(kVK_F18) {
-                if event.modifierFlags.contains(.option) {
-                    return beginAIEdit(client: sender)
-                }
-                return event.modifierFlags.contains(.shift)
-                    ? switchEnglishProfile(client: sender)
-                    : switchLanguage(client: sender)
-            }
-            if Self.isAsciiMode {
-                return handleEnglish(event, client: sender)
-            }
-            guard let key = KeyEventMapper.map(Self.keyEvent(from: event)) else { return false }
-            guard let state = consume(key, caret: Self.caretRect(client: sender)) else { return false }
-            Self.draw(state, client: sender)
-            return true
-
-        default:
-            return false
+        // `characters` is only readable on key events; other event types raise (D13).
+        guard let event, event.type == .keyDown else { return false }
+        #if DEBUG
+        log.debug("keyDown code=\(event.keyCode) mods=\(event.modifierFlags.rawValue)")
+        #endif
+        let isModeKey = event.keyCode == UInt16(kVK_F18)
+        // As F18, Caps Lock repeats like any other key: held for half a second it would
+        // flip the mode a dozen times a second.
+        if isModeKey, event.isARepeat { return true }
+        takeOver()
+        ActiveInputSource.keyDidArrive()
+        if let handled = AIEditClient.handle(event, client: sender) { return handled }
+        if isModeKey {
+            if event.modifierFlags.contains(.option) { return beginAIEdit(client: sender) }
+            return event.modifierFlags.contains(.shift)
+                ? switchEnglishProfile(client: sender)
+                : switchLanguage(client: sender)
         }
+        let closedCard = MainActor.assumeIsolated {
+            SwitchAnimationPanel.shared.dismiss()
+            return ModeStatusPanel.closeIfOpen()
+        }
+        if closedCard, event.keyCode == UInt16(kVK_Escape) { return true }
+        if Self.isAsciiMode { return handleEnglish(event, client: sender) }
+
+        guard let key = KeyEventMapper.map(Self.keyEvent(from: event)) else { return false }
+        let reply = Self.session.handle(key)
+        if let state = reply.state { render(state, client: sender) }
+        return reply.isHandled
     }
 
     /// Caps Lock, remapped to F18 before it reaches IMK (D11). Switching inside HAL rather
@@ -143,15 +188,10 @@ final class InputController: IMKInputController {
     /// switch takes 400 ms to 1.5 s to reach the client, and every key typed in that window
     /// lands in the source being left. Nothing here waits on anything.
     private func switchLanguage(client sender: Any!) -> Bool {
-        let caret = Self.caretRect(client: sender)
-        Self.isAsciiMode.toggle()
-        let name = Self.isAsciiMode ? (englishProfile == .assist ? "EN+" : "EN") : "Chinese"
-        log.info("mode=\(name, privacy: .public)")
         resetEnglishCompletion()
-        if let state = commitWithReturn() { Self.draw(state, client: sender) }
-        session?.setAsciiMode(Self.isAsciiMode)
-        publishMode()
-        showSwitchAnimation(caret: caret)
+        finishComposition(client: sender)
+        Self.isAsciiMode.toggle()
+        modeDidChange(client: sender)
         return true
     }
 
@@ -160,148 +200,114 @@ final class InputController: IMKInputController {
     /// goes straight to EN+, which keeps the common "I want assisted English now" gesture
     /// to one chord; ordinary Caps returns to Chinese afterwards.
     private func switchEnglishProfile(client sender: Any!) -> Bool {
-        let caret = Self.caretRect(client: sender)
         resetEnglishCompletion()
+        finishComposition(client: sender)
         if !Self.isAsciiMode {
-            if let state = endComposition() { Self.draw(state, client: sender) }
             Self.isAsciiMode = true
             englishProfile = .assist
-            session?.setAsciiMode(true)
         } else {
             englishProfile = englishProfile == .assist ? .direct : .assist
         }
-        log.info("englishProfile=\(self.englishProfile == .assist ? "EN+" : "EN", privacy: .public)")
-        publishMode()
-        showSwitchAnimation(caret: caret)
+        // The spelling server takes 90 ms to answer for the first time.
+        if englishProfile == .assist {
+            perform(#selector(warmUpSpelling), with: nil, afterDelay: 0)
+        }
+        modeDidChange(client: sender)
         return true
     }
 
-    // MARK: - AI Editing
-
-    /// While the AI Editing panel is visible, IMK still owns the keystrokes. Returning nil
-    /// means "dismiss the interaction and let the ordinary HAL/client path see this key", so
-    /// starting to type never traps the user in a modal interaction.
-    private func handleAIEditEvent(_ event: NSEvent, client sender: Any!) -> Bool? {
-        let phase = MainActor.assumeIsolated { AIEditController.shared.phase }
-        guard case .hidden = phase else {
-            if Int(event.keyCode) == kVK_Escape {
-                hideAIEdit()
-                return true
-            }
-
-            switch phase {
-            case .choosing:
-                let action: AIEditAction?
-                switch Int(event.keyCode) {
-                case kVK_ANSI_1, kVK_ANSI_Keypad1:
-                    action = .correct
-                case kVK_ANSI_2, kVK_ANSI_Keypad2:
-                    action = .rephrase
-                default:
-                    action = nil
-                }
-                guard let action else {
-                    hideAIEdit()
-                    return nil
-                }
-                MainActor.assumeIsolated { AIEditController.shared.select(action) }
-                return true
-
-            case .result:
-                guard Int(event.keyCode) == kVK_Return ||
-                        Int(event.keyCode) == kVK_ANSI_KeypadEnter else {
-                    hideAIEdit()
-                    return nil
-                }
-                guard let replacement = MainActor.assumeIsolated({
-                    AIEditController.shared.replacement()
-                }) else {
-                    hideAIEdit()
-                    return true
-                }
-                return applyAIEdit(replacement, client: sender)
-
-            case .generating, .failure:
-                hideAIEdit()
-                return nil
-
-            case .hidden:
-                return nil
-            }
-        }
-        return nil
+    private func modeDidChange(client sender: Any!) {
+        log.info("mode=\(String(describing: self.mode), privacy: .public)")
+        publishMode()
+        let mode = mode
+        let caret = Self.caretRect(client: sender)
+        MainActor.assumeIsolated { SwitchAnimationPanel.shared.show(mode, caret: caret) }
     }
 
+    private var mode: SwitchAnimationMode {
+        guard Self.isAsciiMode else { return .chinese }
+        return englishProfile == .assist ? .englishAssist : .english
+    }
+
+    private func publishMode() {
+        let isAscii = Self.isAsciiMode
+        let profile = englishProfile
+        MainActor.assumeIsolated {
+            ModeState.shared.isAscii = isAscii
+            ModeState.shared.englishProfile = profile
+        }
+    }
+
+    private func hideSwitchAnimation() {
+        MainActor.assumeIsolated { SwitchAnimationPanel.shared.hide() }
+    }
+
+    /// The selection is what gets edited, so whatever is being composed is settled first.
     private func beginAIEdit(client sender: Any!) -> Bool {
         resetEnglishCompletion()
         hideSwitchAnimation()
-
-        let caret = Self.caretRect(client: sender)
-        guard let client = sender as? IMKTextInput else {
-            MainActor.assumeIsolated {
-                AIEditController.shared.fail(
-                    "This field does not expose editable text to the input method.",
-                    caret: caret
-                )
-            }
-            return true
-        }
-
-        let range = client.selectedRange()
-        guard range.location != NSNotFound,
-              range.length > 0,
-              range.length <= Self.aiEditMaximumLength,
-              let attributedText = client.attributedSubstring(from: range),
-              attributedText.length == range.length,
-              attributedText.string.utf16.count == range.length else {
-            MainActor.assumeIsolated {
-                AIEditController.shared.fail(
-                    "Select 1–\(Self.aiEditMaximumLength) editable characters first.",
-                    caret: caret
-                )
-            }
-            return true
-        }
-
-        let snapshot = AIEditSnapshot(text: attributedText.string,
-                                                  range: range,
-                                                  clientID: Self.clientID(sender))
-        let selectionRect = Self.selectionRect(client: client, range: range)
-        MainActor.assumeIsolated {
-            AIEditController.shared.begin(snapshot: snapshot, caret: selectionRect)
-        }
-        log.info("ai edit opened client=\(snapshot.clientID, privacy: .public) length=\(range.length)")
+        finishComposition(client: sender)
+        AIEditClient.open(client: sender)
         return true
     }
 
-    /// The model can take seconds. Re-read all volatile client state before inserting so a
-    /// result can never overwrite a new selection, a new document, or a different app.
-    private func applyAIEdit(_ replacement: AIEditReplacement,
-                                         client sender: Any!) -> Bool {
-        guard let client = sender as? IMKTextInput,
-              Self.clientID(sender) == replacement.snapshot.clientID,
-              client.selectedRange() == replacement.snapshot.range,
-              let currentText = client.attributedSubstring(from: replacement.snapshot.range),
-              currentText.length == replacement.snapshot.range.length,
-              currentText.string == replacement.snapshot.text else {
-            let caret = Self.caretRect(client: sender)
-            MainActor.assumeIsolated {
-                AIEditController.shared.fail(
-                    "The selection changed while the model was working, so nothing was replaced.",
-                    caret: caret
-                )
-            }
-            return true
-        }
+    // MARK: - Drawing
 
-        client.insertText(replacement.text, replacementRange: replacement.snapshot.range)
-        hideAIEdit()
-        log.info("ai edit applied action=\(replacement.action.rawValue, privacy: .public) client=\(replacement.snapshot.clientID, privacy: .public) sourceLength=\(replacement.snapshot.range.length) resultLength=\(replacement.text.utf16.count)")
-        return true
+    /// The client gets its text first. The candidate window follows once `handle` has
+    /// returned: it takes another round trip to the client and a layout, and neither should
+    /// hold up the letter that was typed. Keys arriving faster than that share one update.
+    private func render(_ state: EngineState, client sender: Any!) {
+        if let client = sender as? IMKTextInput { Self.draw(state, client: client) }
+        guard !state.candidates.isEmpty else { return hideCandidates() }
+        Self.pendingState = state
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showCandidates), object: nil)
+        perform(#selector(showCandidates), with: nil, afterDelay: 0, inModes: [.common])
     }
 
-    private func hideAIEdit() {
-        MainActor.assumeIsolated { AIEditController.shared.dismiss() }
+    private static func draw(_ state: EngineState, client: any IMKTextInput) {
+        if let commit = state.commitText {
+            client.insertText(commit, replacementRange: noRange)
+            // That took the marked text with it.
+            if state.composition == nil { return }
+        }
+        let text = state.composition?.text ?? ""
+        let underlined = NSAttributedString(string: text,
+                                            attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue])
+        client.setMarkedText(underlined,
+                             selectionRange: NSRange(location: state.composition?.cursor ?? 0, length: 0),
+                             replacementRange: noRange)
+    }
+
+    @objc private func showCandidates() {
+        guard Self.current === self, let state = Self.pendingState else { return }
+        Self.pendingState = nil
+        let caret = Self.caretRect(client: client())
+        MainActor.assumeIsolated { CandidatePanel.shared.show(state, caret: caret) }
+    }
+
+    private func hideCandidates() {
+        Self.pendingState = nil
+        MainActor.assumeIsolated { CandidatePanel.shared.hide() }
+    }
+
+    // MARK: - Clicks in HAL's panels
+
+    static func pickCandidate(at index: Int) {
+        guard let state = session.pick(onPageIndex: index) else { return }
+        current?.render(state, client: current?.client())
+    }
+
+    static func turnPage(forward: Bool) {
+        guard let state = session.turnPage(forward: forward) else { return }
+        current?.render(state, client: current?.client())
+    }
+
+    static func acceptEnglish(at index: Int) {
+        current?.acceptEnglish(at: index)
+    }
+
+    static func confirmAIEdit() {
+        AIEditClient.confirm(client: current?.client())
     }
 
     // MARK: - English Assist
@@ -316,173 +322,109 @@ final class InputController: IMKInputController {
         if let action = englishCompletion.handleSuggestionKey(Self.keyEvent(from: event),
                                                                selection: selection,
                                                                visible: englishSuggestionVisible) {
-            switch action {
-            case .passThrough:
-                resetEnglishCompletion()
-                return false
-            case .dismiss:
-                resetEnglishCompletion()
-                return true
-            case .showSuggestions:
-                showEnglishSuggestions()
-                return true
-            case let .replace(text, range):
-                guard let client = sender as? IMKTextInput else {
-                    resetEnglishCompletion()
-                    return false
-                }
-                resetEnglishCompletion()
-                client.insertText(text, replacementRange: range)
-                log.info("EN+ accepted replacement length=\(text.utf16.count) range=\(NSStringFromRange(range), privacy: .public)")
-                return true
-            }
+            return perform(action, client: sender)
         }
 
         switch Int(event.keyCode) {
         case kVK_Delete:
             englishCompletion.deleteBackward(caretLocation: selection?.location,
                                              selectionLength: selection?.length ?? 0)
-            scheduleEnglishRefreshIfNeeded()
-            return false
-
         default:
             guard englishCompletion.append(event.characters ?? "",
                                            caretLocation: selection?.location) else {
                 resetEnglishCompletion()
                 return false
             }
-            scheduleEnglishRefreshIfNeeded()
+        }
+        scheduleEnglishRefresh()
+        return false
+    }
+
+    private func acceptEnglish(at index: Int) {
+        guard englishSuggestionVisible,
+              let action = englishCompletion.pick(index, selection: Self.selectionRange(client: client()))
+        else { return resetEnglishCompletion() }
+        _ = perform(action, client: client())
+    }
+
+    private func perform(_ action: EnglishCompletionSession.SuggestionKeyAction, client sender: Any!) -> Bool {
+        switch action {
+        case .showSuggestions:
+            showEnglishSuggestions()
+            return true
+        case .passThrough:
+            resetEnglishCompletion()
             return false
+        case .dismiss:
+            resetEnglishCompletion()
+            return true
+        case let .replace(text, range):
+            resetEnglishCompletion()
+            guard let client = sender as? IMKTextInput else { return false }
+            client.insertText(text, replacementRange: range)
+            log.info("EN+ accepted replacement length=\(text.utf16.count) range=\(NSStringFromRange(range), privacy: .public)")
+            return true
         }
     }
 
-    private func scheduleEnglishRefreshIfNeeded() {
+    private func scheduleEnglishRefresh() {
+        cancelEnglishRefresh()
+        englishSuggestionVisible = false
+        hideCandidates()
+        guard englishCompletion.canRequestSuggestion else { return }
+        perform(#selector(refreshEnglishSuggestion), with: nil,
+                afterDelay: SettingsStore.load().englishCompletionDelay)
+    }
+
+    private func cancelEnglishRefresh() {
         NSObject.cancelPreviousPerformRequests(withTarget: self,
                                                selector: #selector(refreshEnglishSuggestion),
                                                object: nil)
-        englishSuggestionVisible = false
-        MainActor.assumeIsolated { CandidatePanel.shared.hide() }
-        guard englishCompletion.canRequestSuggestion else { return }
-        let delay = SettingsStore.load().englishCompletionDelay
-        perform(#selector(refreshEnglishSuggestion), with: nil,
-                afterDelay: delay)
     }
 
     @objc private func refreshEnglishSuggestion() {
-        guard Self.isAsciiMode, englishProfile == .assist,
+        guard Self.current === self, Self.isAsciiMode, englishProfile == .assist,
               englishCompletion.canRequestSuggestion else { return }
-        let prefix = englishCompletion.prefix
-        let candidates = NSSpellChecker.shared.completions(
-            forPartialWordRange: NSRange(location: 0, length: prefix.utf16.count),
-            in: prefix,
-            language: "en_GB",
-            inSpellDocumentWithTag: 0
-        ) ?? []
-        englishCompletion.updateSuggestions(candidates)
-        guard !englishCompletion.suggestions.isEmpty else {
-            englishSuggestionVisible = false
-            MainActor.assumeIsolated { CandidatePanel.shared.hide() }
-            return
-        }
+        englishCompletion.updateSuggestions(Self.completions(for: englishCompletion.prefix))
+        guard !englishCompletion.suggestions.isEmpty else { return }
         englishSuggestionVisible = true
         showEnglishSuggestions()
     }
 
+    @objc private func warmUpSpelling() {
+        _ = Self.completions(for: "the")
+    }
+
+    private static func completions(for prefix: String) -> [String] {
+        NSSpellChecker.shared.completions(
+            forPartialWordRange: NSRange(location: 0, length: prefix.utf16.count),
+            in: prefix, language: "en_GB", inSpellDocumentWithTag: 0) ?? []
+    }
+
     private func showEnglishSuggestions() {
-        guard englishSuggestionVisible, !englishCompletion.suggestions.isEmpty else { return }
         let prefix = englishCompletion.prefix
         let suggestions = englishCompletion.suggestions
         let highlightedIndex = englishCompletion.highlightedIndex
         let caret = Self.caretRect(client: client())
         MainActor.assumeIsolated {
-            CandidatePanel.shared.showEnglish(prefix: prefix,
-                                              suggestions: suggestions,
-                                              highlightedIndex: highlightedIndex,
-                                              caret: caret)
+            CandidatePanel.shared.showEnglish(prefix: prefix, suggestions: suggestions,
+                                              highlightedIndex: highlightedIndex, caret: caret)
         }
     }
 
     private func resetEnglishCompletion() {
-        NSObject.cancelPreviousPerformRequests(withTarget: self,
-                                               selector: #selector(refreshEnglishSuggestion),
-                                               object: nil)
+        cancelEnglishRefresh()
         englishCompletion.reset()
+        guard englishSuggestionVisible else { return }
         englishSuggestionVisible = false
-        MainActor.assumeIsolated { CandidatePanel.shared.hide() }
+        hideCandidates()
     }
 
-    private func publishMode() {
-        let isAscii = Self.isAsciiMode
-        let profile = englishProfile
-        MainActor.assumeIsolated {
-            ModeState.shared.isAscii = isAscii
-            ModeState.shared.englishProfile = profile
-        }
-    }
-
-    /// D24's boundary: the input controller publishes only semantic mode + caret. Window
-    /// behavior and the replaceable experimental skin both live under Panel/.
-    private func showSwitchAnimation(caret: NSRect) {
-        let mode: SwitchAnimationMode
-        if !Self.isAsciiMode {
-            mode = .chinese
-        } else {
-            mode = englishProfile == .assist ? .englishAssist : .english
-        }
-        MainActor.assumeIsolated {
-            SwitchAnimationPanel.shared.show(mode, caret: caret)
-        }
-    }
-
-    private func hideSwitchAnimation() {
-        MainActor.assumeIsolated {
-            SwitchAnimationPanel.shared.hide()
-        }
-    }
-
-    private func consume(_ key: RimeKey, caret: NSRect) -> EngineState? {
-        guard let session, let state = session.handle(key) else { return nil }
-        MainActor.assumeIsolated {
-            if state.candidates.isEmpty {
-                CandidatePanel.shared.hide()
-            } else {
-                CandidatePanel.shared.show(state, caret: caret)
-            }
-        }
-        return state
-    }
-
-    private func commitWithReturn() -> EngineState? {
-        MainActor.assumeIsolated { CandidatePanel.shared.hide() }
-        return session?.commitWithReturn()
-    }
-
-    private func endComposition() -> EngineState? {
-        MainActor.assumeIsolated { CandidatePanel.shared.hide() }
-        return session?.reset()
-    }
-
-    // MARK: - Talking to the client
-
-    private static func draw(_ state: EngineState, client sender: Any!) {
-        guard let client = sender as? IMKTextInput else { return }
-        if let commit = state.commitText {
-            client.insertText(commit, replacementRange: noRange)
-        }
-        guard let marked = state.composition else {
-            client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0),
-                                 replacementRange: noRange)
-            return
-        }
-        let underlined: [NSAttributedString.Key: Any] = [.underlineStyle: NSUnderlineStyle.single.rawValue]
-        client.setMarkedText(NSAttributedString(string: marked.text, attributes: underlined),
-                             selectionRange: NSRange(location: marked.cursor, length: 0),
-                             replacementRange: noRange)
-    }
+    // MARK: - Reading the client
 
     /// Screen rectangle of the composition's first character, which is what the candidate
-    /// window hangs off. Some clients lie about it; that is what the M5 test matrix is for.
-    private static func caretRect(client sender: Any!) -> NSRect {
+    /// window hangs off. IMK counts from the start of the composition, not of the document.
+    static func caretRect(client sender: Any!) -> NSRect {
         guard let client = sender as? IMKTextInput else { return .zero }
         var rect = NSRect.zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
@@ -495,15 +437,11 @@ final class InputController: IMKInputController {
         return range.location == NSNotFound ? nil : range
     }
 
-    private static func selectionRect(client: IMKTextInput, range: NSRange) -> NSRect {
-        var rect = NSRect.zero
-        _ = client.attributes(forCharacterIndex: range.location, lineHeightRectangle: &rect)
-        return rect
+    static func clientID(_ sender: Any!) -> String {
+        (sender as? IMKTextInput)?.bundleIdentifier() ?? "unknown"
     }
 
-    // MARK: - Events
-
-    private static func keyEvent(from event: NSEvent) -> KeyEvent {
+    static func keyEvent(from event: NSEvent) -> KeyEvent {
         KeyEvent(keyCode: event.keyCode,
                  characters: event.characters,
                  modifiers: modifiers(from: event.modifierFlags))
@@ -517,9 +455,5 @@ final class InputController: IMKInputController {
         if flags.contains(.option) { modifiers.insert(.option) }
         if flags.contains(.command) { modifiers.insert(.command) }
         return modifiers
-    }
-
-    private static func clientID(_ sender: Any!) -> String {
-        (sender as? IMKTextInput)?.bundleIdentifier() ?? "unknown"
     }
 }

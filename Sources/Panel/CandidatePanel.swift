@@ -1,112 +1,87 @@
 import AppKit
-import OSLog
 import SwiftUI
 
-private let log = Logger(subsystem: "com.hal.inputmethod", category: "panel")
-
-/// The candidate window: one borderless, non-activating panel shared by every controller,
-/// since only one client can be composing at a time.
-///
-/// Non-activating matters. A panel that takes key focus would pull it away from the app
-/// being typed into, and the composition would die on the spot.
+/// The candidate window, shared by every controller, since only one client can be composing
+/// at a time. A click picks; the client keeps the keyboard throughout.
 @MainActor
 final class CandidatePanel {
     static let shared = CandidatePanel()
 
-    private let panel: NSPanel
-    private let hosting: NSHostingView<CandidatePanelRootView>
+    /// Away for longer than this, the window makes an entrance; between two words it is
+    /// simply there again.
+    private static let pause: TimeInterval = 1.5
+
+    private let panel: FloatingPanel<CandidatePanelView>
+    private var entrance = 0
+    private var hiddenAt = -TimeInterval.infinity
 
     private init() {
-        hosting = NSHostingView(rootView: CandidatePanelRootView(content: .chinese(.idle,
-                                                                                   justAppeared: false,
-                                                                                   scheme: .aurora,
-                                                                                   maxWidth: UserSettings.defaultCandidateWindowMaxWidth)))
-        panel = NSPanel(contentRect: .zero,
-                        styleMask: [.nonactivatingPanel, .borderless],
-                        backing: .buffered,
-                        defer: false)
-        panel.isFloatingPanel = true
-        panel.level = .popUpMenu
-        panel.hidesOnDeactivate = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        // Clicking to pick a candidate is Backlog; until then the panel is inert.
-        panel.ignoresMouseEvents = true
-        // No `.stationary`: it pins the panel to the space it first appeared on, so apps
-        // living on other spaces (one window per space) never saw any candidates. The
-        // standard input-method behavior is canJoinAllSpaces + fullScreenAuxiliary.
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = hosting
+        panel = FloatingPanel(rootView: CandidatePanelView(content: nil))
     }
 
     func show(_ state: EngineState, caret: NSRect) {
         guard !state.candidates.isEmpty else { return hide() }
-        let justAppeared = !panel.isVisible
-        // Read on every show rather than cached: the control center (D21) writes this file
-        // directly, and a fresh read is cheap enough not to bother syncing otherwise.
+        // Read on every show rather than cached: the control center writes this file
+        // directly, and an unchanged file costs one stat.
         let settings = SettingsStore.load()
-        hosting.rootView = CandidatePanelRootView(content: .chinese(state,
-                                                                     justAppeared: justAppeared,
-                                                                     scheme: settings.candidateColorScheme,
-                                                                     maxWidth: settings.candidateWindowMaxWidth))
-        present(caret: caret)
+        present(.chinese(state, scheme: settings.candidateColorScheme,
+                         maxWidth: settings.candidateWindowMaxWidth), caret: caret)
     }
 
-    func showEnglish(prefix: String, suggestions: [String], highlightedIndex: Int,
-                     caret: NSRect) {
+    func showEnglish(prefix: String, suggestions: [String], highlightedIndex: Int, caret: NSRect) {
         guard !prefix.isEmpty, !suggestions.isEmpty else { return hide() }
-        hosting.rootView = CandidatePanelRootView(content: .english(prefix: prefix,
-                                                                     suggestions: suggestions,
-                                                                     highlightedIndex: highlightedIndex,
-                                                                     justAppeared: !panel.isVisible,
-                                                                     scheme: SettingsStore.load().candidateColorScheme))
-        present(caret: caret)
-    }
-
-    private func present(caret: NSRect) {
-        hosting.layoutSubtreeIfNeeded()
-        // CandidateView already holds itself to the user's max width, ellipsizing an
-        // overlong page rather than stretching the panel off screen (D21).
-        let size = hosting.fittingSize
-        panel.setContentSize(size)
-        let origin = PanelAnchoring.origin(for: size, caret: caret)
-        panel.setFrameOrigin(origin)
-        panel.orderFrontRegardless()
-        log.debug("present caret=\(NSStringFromRect(caret), privacy: .public) size=\(NSStringFromSize(size), privacy: .public) origin=\(NSStringFromPoint(origin), privacy: .public) onScreen=\(NSScreen.screens.contains { $0.frame.contains(origin) }, privacy: .public)")
+        present(.english(prefix: prefix, suggestions: suggestions, highlightedIndex: highlightedIndex,
+                         scheme: SettingsStore.load().candidateColorScheme), caret: caret)
     }
 
     func hide() {
+        guard panel.isVisible else { return }
         panel.orderOut(nil)
+        hiddenAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// Laying out a first page loads the fonts and SwiftUI's machinery, which takes about as
+    /// long as twenty later ones.
+    func warmUp() {
+        let page = ["你好", "你", "拟好"].map { Candidate(text: $0) }
+        panel.rootView = CandidatePanelView(content: .chinese(EngineState(candidates: page), scheme: .aurora,
+                                                              maxWidth: UserSettings.defaultCandidateWindowMaxWidth))
+        _ = panel.fittingSize()
+    }
+
+    private func present(_ content: CandidatePanelView.Content, caret: NSRect) {
+        if !panel.isVisible, ProcessInfo.processInfo.systemUptime - hiddenAt > Self.pause { entrance += 1 }
+        panel.rootView = CandidatePanelView(content: content, entrance: entrance)
+        let caret = PanelAnchoring.anchor(caret)
+        let size = panel.fittingSize()
+        let side = PanelAnchoring.side(for: size.height - 2 * PanelSurface.margin, caret: caret)
+        panel.setFrame(PanelAnchoring.frame(for: size, margin: PanelSurface.margin, caret: caret, side: side),
+                       display: true)
+        panel.orderFrontRegardless()
     }
 }
 
-private struct CandidatePanelRootView: View {
+private struct CandidatePanelView: View {
     enum Content {
-        case chinese(EngineState, justAppeared: Bool, scheme: CandidateColorScheme,
-                     maxWidth: CGFloat)
-        case english(prefix: String, suggestions: [String], highlightedIndex: Int,
-                     justAppeared: Bool, scheme: CandidateColorScheme)
+        case chinese(EngineState, scheme: CandidateColorScheme, maxWidth: CGFloat)
+        case english(prefix: String, suggestions: [String], highlightedIndex: Int, scheme: CandidateColorScheme)
     }
 
-    let content: Content
+    let content: Content?
+    var entrance = 0
 
-    @ViewBuilder var body: some View {
+    var body: some View {
         switch content {
-        case let .chinese(state, justAppeared, scheme, maxWidth):
-            CandidateView(candidates: state.candidates,
-                          highlightedIndex: state.highlightedIndex,
-                          page: state.page,
-                          justAppeared: justAppeared,
-                          scheme: scheme,
-                          maxWidth: maxWidth,
-                          removal: state.removal)
-        case let .english(prefix, suggestions, highlightedIndex, justAppeared, scheme):
-            EnglishCompletionView(prefix: prefix,
-                                  suggestions: suggestions,
-                                  highlightedIndex: highlightedIndex,
-                                  justAppeared: justAppeared,
-                                  scheme: scheme)
+        case let .chinese(state, scheme, maxWidth):
+            CandidateView(candidates: state.candidates, highlightedIndex: state.highlightedIndex,
+                          page: state.page, scheme: scheme, maxWidth: maxWidth, entrance: entrance,
+                          removal: state.removal, onPick: InputController.pickCandidate,
+                          onTurnPage: InputController.turnPage)
+        case let .english(prefix, suggestions, highlightedIndex, scheme):
+            EnglishCompletionView(prefix: prefix, suggestions: suggestions, highlightedIndex: highlightedIndex,
+                                  scheme: scheme, entrance: entrance, onPick: InputController.acceptEnglish)
+        case nil:
+            EmptyView()
         }
     }
 }

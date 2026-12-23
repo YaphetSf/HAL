@@ -30,26 +30,13 @@ struct SpellerRule: Codable, Equatable, Identifiable {
     }
 }
 
-/// One manual weight (M8): when the composed input matches `input`, `candidate` is
-/// boosted to the top of the current page.
-struct WeightRule: Codable, Equatable, Identifiable {
-    var id = UUID()
-    var input: String
-    var candidate: String
-
-    static func isValid(input: String, candidate: String) -> Bool {
-        !input.isEmpty && !candidate.isEmpty
-    }
-}
-
 /// The small settings payload shared by the input method and HAL control center (D21/D22). New fields decode
 /// with defaults so an existing appearance-only Settings.json keeps working.
 struct UserSettings: Codable, Equatable {
     static let defaultEnglishCompletionDelay: TimeInterval = 0.075
     static let englishCompletionDelayRange: ClosedRange<TimeInterval> = 0...0.3
     static let defaultAsciiPhrases = ["e.g.", "i.e.", "etc."]
-    /// How many candidates librime puts on one page, wired into rime's `menu/page_size`
-    /// by the patch writer (D21). Selection numbers 1-9 stay unambiguous, so the ceiling is 9.
+    /// Selection numbers 1-9 stay unambiguous, so the ceiling is 9 (D21).
     static let candidatePageSizeRange = 3...9
     static let defaultCandidatePageSize = 5
     /// How wide the candidate window may grow before a single long candidate gets
@@ -59,12 +46,11 @@ struct UserSettings: Codable, Equatable {
     static let defaultCandidateWindowMaxWidth = 640.0
 
     var candidateColorScheme: CandidateColorScheme
-    /// The user-built schemes (D2x), selectable beside the presets; the live one is named
+    /// The user-built schemes (D21), selectable beside the presets; the live one is named
     /// by `candidateColorScheme.customID`.
     var customColorSchemes: [CustomColorScheme]
     var englishCompletionDelay: TimeInterval
-    /// Candidates per page in the candidate window (D21): rime's `menu/page_size`,
-    /// 3-9, applied by the patch writer.
+    /// Candidates per page in the candidate window (D21, D32), 3-9.
     var candidatePageSize: Int
     /// Hard cap on the candidate window's width (D21); a single candidate longer than
     /// the cap is ellipsized instead of stretching the row off screen. Read live by the
@@ -72,7 +58,6 @@ struct UserSettings: Codable, Equatable {
     var candidateWindowMaxWidth: Double
     var spellerRules: [SpellerRule]
     var asciiPhrases: [String]
-    var weightedCandidates: [WeightRule]
     /// What a mode switch plays: an artwork stamp or the tennis serve (D26).
     var switchAnimation: SwitchAnimationChoice
     /// AI-edit provider and its endpoint configuration (D28).
@@ -87,7 +72,6 @@ struct UserSettings: Codable, Equatable {
          candidateWindowMaxWidth: Double = Self.defaultCandidateWindowMaxWidth,
          spellerRules: [SpellerRule] = [SpellerRule.dinToDing],
          asciiPhrases: [String] = UserSettings.defaultAsciiPhrases,
-         weightedCandidates: [WeightRule] = [],
          switchAnimation: SwitchAnimationChoice = .miku,
          aiEdit: AIEditSettings = AIEditSettings(),
          functionKeys: Set<TopRowKey> = []) {
@@ -98,7 +82,6 @@ struct UserSettings: Codable, Equatable {
         self.candidateWindowMaxWidth = Self.clampMaxWidth(candidateWindowMaxWidth)
         self.spellerRules = spellerRules
         self.asciiPhrases = asciiPhrases
-        self.weightedCandidates = weightedCandidates
         self.switchAnimation = switchAnimation
         self.aiEdit = aiEdit
         self.functionKeys = functionKeys
@@ -130,8 +113,6 @@ struct UserSettings: Codable, Equatable {
         }
         asciiPhrases = try values.decodeIfPresent([String].self, forKey: .asciiPhrases)
             ?? Self.defaultAsciiPhrases
-        weightedCandidates = try values.decodeIfPresent([WeightRule].self,
-                                                        forKey: .weightedCandidates) ?? []
         switchAnimation = (try? values.decodeIfPresent(SwitchAnimationChoice.self,
                                                     forKey: .switchAnimation)) ?? .miku
         aiEdit = (try? values.decodeIfPresent(AIEditSettings.self,
@@ -152,7 +133,6 @@ struct UserSettings: Codable, Equatable {
         try container.encode(candidateWindowMaxWidth, forKey: .candidateWindowMaxWidth)
         try container.encode(spellerRules, forKey: .spellerRules)
         try container.encode(asciiPhrases, forKey: .asciiPhrases)
-        try container.encode(weightedCandidates, forKey: .weightedCandidates)
         try container.encode(switchAnimation, forKey: .switchAnimation)
         try container.encode(aiEdit, forKey: .aiEdit)
         try container.encode(functionKeys.sorted().map(\.rawValue), forKey: .functionKeys)
@@ -166,7 +146,6 @@ struct UserSettings: Codable, Equatable {
         case candidateWindowMaxWidth
         case spellerRules
         case asciiPhrases
-        case weightedCandidates
         case switchAnimation
         case aiEdit
         case functionKeys
@@ -190,71 +169,34 @@ struct UserSettings: Codable, Equatable {
     }
 }
 
-/// `~/Library/Application Support/HAL/Settings.json` is the only shared store. No XPC or
-/// App Group: the settings app writes atomically and HAL loads at the next relevant event.
-/// Reading is the hot path — every keystroke goes through InputSession's settings closure —
-/// so a load costs one stat unless the file changed. The writer lives in the settings app
-/// target (`SettingsWriter.swift`), which is what makes this store single-writer.
+/// The directory HAL's two processes share, and Settings.json in it. No XPC or App Group: the
+/// control center writes atomically and HAL loads at the next relevant event. The writer lives
+/// in the settings app target (`SettingsWriter.swift`), which is what keeps Settings.json
+/// single-writer.
 enum SettingsStore {
     static let log = Logger(subsystem: "com.hal.inputmethod", category: "settings")
 
     /// Test isolation only: redirects reads and writes away from the user's real
-    /// `~/Library/Application Support/HAL/Settings.json`. Never set in production.
-    nonisolated(unsafe) static var directoryOverride: URL? {
-        didSet { cache = nil }
-    }
+    /// `~/Library/Application Support/HAL`. Never set in production.
+    nonisolated(unsafe) static var directoryOverride: URL?
 
-    /// The one directory both processes agree on. Settings.json and anything else HAL
-    /// keeps for itself — D26's artwork — live side by side in it.
+    private static let standardDirectory = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("HAL")
+
+    /// Settings.json, the two word lists and D26's artwork live side by side in here.
     static var directory: URL {
-        directoryOverride
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("HAL")
+        directoryOverride ?? standardDirectory
     }
 
-    static var url: URL {
-        directory.appendingPathComponent("Settings.json")
-    }
+    /// Every access in a process happens on its main thread: IMK key handling, panels, and
+    /// the settings app are all main-thread callers. That is the same contract
+    /// `RimeRuntime.api` rests on; the compiler cannot see it.
+    nonisolated(unsafe) static let file = SharedFile("Settings.json", fallback: UserSettings())
 
-    /// What one stat of Settings.json identifies. Size rides along with mtime so two
-    /// writes inside one timestamp tick still count as different files.
-    private struct CacheEntry: Equatable {
-        let modified: Date
-        let size: Int
-        let settings: UserSettings
-    }
-
-    /// Every settings access in a process happens on its main thread — IMK key handling,
-    /// panels, and the settings app are all main-thread callers. That is the same
-    /// contract `RimeRuntime.api` rests on; the compiler cannot see it.
-    nonisolated(unsafe) private static var cache: CacheEntry?
+    static var url: URL { file.url }
 
     static func load() -> UserSettings {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let modified = attributes[.modificationDate] as? Date,
-              let size = attributes[.size] as? Int else {
-            // No settings file yet: nothing worth remembering.
-            cache = nil
-            return UserSettings()
-        }
-        if let cache, cache.modified == modified, cache.size == size {
-            return cache.settings
-        }
-        do {
-            let settings = try JSONDecoder().decode(UserSettings.self, from: Data(contentsOf: url))
-            cache = CacheEntry(modified: modified, size: size, settings: settings)
-            return settings
-        } catch {
-            // A file hand-edited into invalidity must not silently look like a clean default.
-            log.error("Settings.json is unreadable, using defaults: \(error.localizedDescription, privacy: .public)")
-            cache = CacheEntry(modified: modified, size: size, settings: UserSettings())
-            return UserSettings()
-        }
-    }
-
-    /// Drops the cached read. The writer calls this after saving, so the next load
-    /// re-stats instead of trusting a stale entry.
-    static func invalidateCache() {
-        cache = nil
+        file.load()
     }
 }

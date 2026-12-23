@@ -1,9 +1,8 @@
 import SwiftUI
 
-/// The original D24 tennis serve, kept as the skin behind the Tennis Serve toggle (D26).
+/// The original D24 tennis serve, one of the choices beside the stamp (D26).
 /// Appearance, animation, duration, canvas and caret anchoring all live in this one file.
 struct SwitchAnimationServeEffect: View {
-    /// Infrastructure reads these three values, but owns none of them.
     static let canvasSize = CGSize(width: 150, height: 62)
     static let visibilityDuration: TimeInterval = 0.86
 
@@ -112,40 +111,49 @@ private struct CaretServeEffect: View {
                                     motion: motion)
                 }
             } keyframes: { _ in
+                // The animator would go on from where the last serve ended.
+                let start = ServeMotion()
                 KeyframeTrack(\.ringScale) {
+                    MoveKeyframe(start.ringScale)
                     SpringKeyframe(1.25, duration: 0.13)
                     CubicKeyframe(1.85, duration: 0.17)
                     CubicKeyframe(2.05, duration: 0.48)
                 }
                 KeyframeTrack(\.ringOpacity) {
+                    MoveKeyframe(start.ringOpacity)
                     LinearKeyframe(0.95, duration: 0.05)
                     CubicKeyframe(0, duration: 0.25)
                     LinearKeyframe(0, duration: 0.48)
                 }
                 KeyframeTrack(\.trailScale) {
+                    MoveKeyframe(start.trailScale)
                     SpringKeyframe(1, duration: 0.18)
                     LinearKeyframe(1, duration: 0.34)
                     CubicKeyframe(0.62, duration: 0.12)
                     CubicKeyframe(0, duration: 0.14)
                 }
                 KeyframeTrack(\.trailOpacity) {
+                    MoveKeyframe(start.trailOpacity)
                     LinearKeyframe(1, duration: 0.07)
                     LinearKeyframe(1, duration: 0.43)
                     CubicKeyframe(0, duration: 0.28)
                 }
                 KeyframeTrack(\.ballTravel) {
+                    MoveKeyframe(start.ballTravel)
                     SpringKeyframe(48, duration: 0.24)
                     SpringKeyframe(Metrics.travel, duration: 0.12)
                     LinearKeyframe(Metrics.travel, duration: 0.24)
                     CubicKeyframe(52, duration: 0.18)
                 }
                 KeyframeTrack(\.ballLift) {
+                    MoveKeyframe(start.ballLift)
                     CubicKeyframe(-9, duration: 0.11)
                     SpringKeyframe(2, duration: 0.13)
                     SpringKeyframe(0, duration: 0.12)
                     LinearKeyframe(0, duration: 0.42)
                 }
                 KeyframeTrack(\.ballScale) {
+                    MoveKeyframe(start.ballScale)
                     SpringKeyframe(1.12, duration: 0.14)
                     SpringKeyframe(1, duration: 0.16)
                     LinearKeyframe(1, duration: 0.10)
@@ -153,12 +161,14 @@ private struct CaretServeEffect: View {
                     LinearKeyframe(0.72, duration: 0.26)
                 }
                 KeyframeTrack(\.ballOpacity) {
+                    MoveKeyframe(start.ballOpacity)
                     LinearKeyframe(1, duration: 0.04)
                     LinearKeyframe(1, duration: 0.34)
                     CubicKeyframe(0, duration: 0.10)
                     LinearKeyframe(0, duration: 0.30)
                 }
                 KeyframeTrack(\.badgeScale) {
+                    MoveKeyframe(start.badgeScale)
                     LinearKeyframe(0.78, duration: 0.22)
                     SpringKeyframe(1.08, duration: 0.13)
                     SpringKeyframe(1, duration: 0.13)
@@ -166,24 +176,28 @@ private struct CaretServeEffect: View {
                     CubicKeyframe(0.94, duration: 0.12)
                 }
                 KeyframeTrack(\.badgeOpacity) {
+                    MoveKeyframe(start.badgeOpacity)
                     LinearKeyframe(0, duration: 0.20)
                     CubicKeyframe(1, duration: 0.11)
                     LinearKeyframe(1, duration: 0.29)
                     CubicKeyframe(0, duration: 0.18)
                 }
                 KeyframeTrack(\.sparkScale) {
+                    MoveKeyframe(start.sparkScale)
                     LinearKeyframe(0.2, duration: 0.22)
                     SpringKeyframe(1.15, duration: 0.12)
                     CubicKeyframe(1.55, duration: 0.18)
                     LinearKeyframe(1.55, duration: 0.26)
                 }
                 KeyframeTrack(\.sparkOpacity) {
+                    MoveKeyframe(start.sparkOpacity)
                     LinearKeyframe(0, duration: 0.22)
                     LinearKeyframe(1, duration: 0.08)
                     CubicKeyframe(0, duration: 0.24)
                     LinearKeyframe(0, duration: 0.24)
                 }
                 KeyframeTrack(\.sparkRotation) {
+                    MoveKeyframe(start.sparkRotation)
                     LinearKeyframe(0, duration: 0.20)
                     CubicKeyframe(38, duration: 0.34)
                     LinearKeyframe(38, duration: 0.24)
@@ -229,9 +243,9 @@ private struct CaretServeFrame: View {
     }
     private var landingX: CGFloat { launchX + horizontalSign * Metrics.travel }
     private var badgeY: CGFloat { trailY + verticalSign * 20 }
-    private var accentStart: Color { presentation.scheme.accentStart.feedbackColor }
-    private var accentEnd: Color { presentation.scheme.accentEnd.feedbackColor }
-    private var glow: Color { presentation.scheme.glow.feedbackColor }
+    private var accentStart: Color { presentation.scheme.accentStart.color }
+    private var accentEnd: Color { presentation.scheme.accentEnd.color }
+    private var glow: Color { presentation.scheme.glow.color }
     private var accent: LinearGradient {
         LinearGradient(colors: [accentStart, accentEnd],
                        startPoint: horizontalDirection == .right ? .leading : .trailing,
@@ -347,11 +361,11 @@ private struct ReducedSwitchAnimationEffect: View {
 
     var body: some View {
         let mode = presentation.mode
-        let accent = LinearGradient(colors: [presentation.scheme.accentStart.feedbackColor,
-                                              presentation.scheme.accentEnd.feedbackColor],
+        let accent = LinearGradient(colors: [presentation.scheme.accentStart.color,
+                                              presentation.scheme.accentEnd.color],
                                     startPoint: .leading,
                                     endPoint: .trailing)
-        let glow = presentation.scheme.glow.feedbackColor
+        let glow = presentation.scheme.glow.color
         let badgeX: CGFloat = horizontalDirection == .right ? 68 : 82
         let badgeY: CGFloat = verticalDirection == .below ? 38 : 24
 
@@ -368,6 +382,7 @@ private struct ReducedSwitchAnimationEffect: View {
                 }
             } keyframes: { _ in
                 KeyframeTrack {
+                    MoveKeyframe(0)
                     CubicKeyframe(1, duration: 0.12)
                     LinearKeyframe(1, duration: 0.38)
                     CubicKeyframe(0, duration: 0.20)
@@ -435,29 +450,6 @@ private struct BallMark: View {
             }
         }
         .frame(width: size, height: size)
-    }
-}
-
-private extension SwitchAnimationMode {
-    var label: String {
-        switch self {
-        case .chinese: return "中"
-        case .english: return "EN"
-        case .englishAssist: return "EN+"
-        }
-    }
-
-    var ballSymbol: String {
-        switch self {
-        case .chinese: return "tennisball.fill"
-        case .english, .englishAssist: return "tennisball"
-        }
-    }
-}
-
-private extension RGB {
-    var feedbackColor: Color {
-        Color(red: red, green: green, blue: blue)
     }
 }
 

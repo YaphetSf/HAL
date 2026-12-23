@@ -113,7 +113,7 @@ struct CandidateColorScheme: Codable, Equatable, Sendable {
     }
 }
 
-/// One user-built scheme (D2x): an identity plus the three colors, kept in a list beside
+/// One user-built scheme (D21): an identity plus the three colors, kept in a list beside
 /// the presets and selectable like one. The name is the row position — "Custom 1", ….
 struct CustomColorScheme: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()

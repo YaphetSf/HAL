@@ -48,7 +48,7 @@ final class EnglishCompletionKeyTests: XCTestCase {
         let caret = NSRange(location: 13, length: 0)
         XCTAssertEqual(session.handleSuggestionKey(press(0x30, modifiers: .shift),
                                                     selection: caret, visible: true), .showSuggestions)
-        XCTAssertEqual(session.highlightedSuggestion, "help")
+        XCTAssertEqual(session.suggestions[session.highlightedIndex], "help")
         XCTAssertEqual(session.handleSuggestionKey(press(0x30), selection: caret, visible: true),
                        .replace(text: "help", range: NSRange(location: 10, length: 3)))
     }

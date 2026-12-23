@@ -1,258 +1,128 @@
-import AppKit
 import SwiftUI
 
-/// D21: the universal speller-rule editor. Rules live in local state until the single
-/// top-right Apply & Restart button persists them (Settings.json + custom.yaml) and
-/// restarts the input method to redeploy.
+/// Pinyin that may be typed for other pinyin (D21), and phrases that stay as they are typed
+/// (D23). The input method picks a change up within a second (D33).
 struct FuzzySettingsView: View {
     let scheme: CandidateColorScheme
 
     @State private var rules = SettingsStore.load().spellerRules
     @State private var phrases = SettingsStore.load().asciiPhrases
-    @State private var newInput = ""
-    @State private var newMatch = ""
-    @State private var newPhrase = ""
-    @State private var applyState = ApplyState.idle
+    @State private var input = ""
+    @State private var match = ""
+    @State private var phrase = ""
 
-    private enum ApplyState {
-        case idle
-        case applying
-        case applied
-        case failed
+    private var newRule: SpellerRule? {
+        let rule = SpellerRule(input: input.trimmingCharacters(in: .whitespaces),
+                               match: match.trimmingCharacters(in: .whitespaces))
+        guard SpellerRule.isValid(input: rule.input, match: rule.match),
+              !rules.contains(where: { $0.input == rule.input && $0.match == rule.match })
+        else { return nil }
+        return rule
     }
 
-    private var hasInvalidRule: Bool {
-        rules.contains { !SpellerRule.isValid(input: $0.input, match: $0.match) }
-    }
-
-    private var newRuleIsValid: Bool {
-        SpellerRule.isValid(input: newInput.trimmingCharacters(in: .whitespaces),
-                            match: newMatch.trimmingCharacters(in: .whitespaces))
-    }
-
-    private var hasInvalidPhrase: Bool {
-        phrases.contains { !RimeSpellerPatch.isValidAsciiPhrase($0) }
-    }
-
-    private var newPhraseIsValid: Bool {
-        RimeSpellerPatch.isValidAsciiPhrase(newPhrase.trimmingCharacters(in: .whitespaces))
-            && Array(newPhrase.trimmingCharacters(in: .whitespaces)).count > 1
+    private var newPhrase: String? {
+        let phrase = phrase.trimmingCharacters(in: .whitespaces)
+        guard phrase.count > 1, RimeSpellerPatch.isValidAsciiPhrase(phrase), !phrases.contains(phrase)
+        else { return nil }
+        return phrase
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack {
-                    Spacer()
-                    applyButton
-                }
-                rulesCard
-                asciiCard
-            }
-            .padding(28)
-            .frame(maxWidth: 640, alignment: .leading)
-        }
-        .scrollIndicators(.never)
-    }
-
-    // MARK: Apply & Restart
-
-    private var applyButton: some View {
-        Button {
-            apply()
-        } label: {
-            HStack(spacing: 8) {
-                switch applyState {
-                case .idle, .failed:
-                    Image(systemName: applyState == .failed ? "exclamationmark.triangle" : "arrow.clockwise")
-                case .applying:
-                    ProgressView()
-                        .controlSize(.small)
-                case .applied:
-                    Image(systemName: "checkmark.circle.fill")
-                }
-                Text(applyState == .failed ? "Failed" : applyState == .applied ? "Applied" : "Apply & Restart")
-            }
-        }
-        .buttonStyle(GlassButtonStyle())
-        .disabled(applyState == .applying || hasInvalidRule || hasInvalidPhrase)
-        .opacity(applyState == .applying || hasInvalidRule || hasInvalidPhrase ? 0.45 : 1)
-    }
-
-    private func apply() {
-        applyState = .applying
-        RimeApplyRestart.apply {
-            SettingsStore.saveSpellerRules(rules)
-            SettingsStore.saveAsciiPhrases(phrases)
-            RimeSpellerPatch.write(rules: rules, asciiPhrases: phrases,
-                                   pageSize: SettingsStore.load().candidatePageSize,
-                                   removedWords: RemovedWords.load(),
-                                   in: URL.rimeUserDirectory)
-        } completion: { success in
-            applyState = success ? .applied : .failed
-            resetApplyState()
-        }
-    }
-
-    private func resetApplyState() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
-            if applyState != .applying { applyState = .idle }
-        }
-    }
-
-    // MARK: Rules
-
-    private var rulesCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("RULES")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
-            if rules.isEmpty {
-                Text("No rules")
-                    .font(.callout)
-                    .foregroundStyle(.tertiary)
-            }
-            ForEach($rules) { $rule in
-                ruleRow($rule)
-            }
-            addRow
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
-    }
-
-    private func ruleRow(_ rule: Binding<SpellerRule>) -> some View {
-        let valid = SpellerRule.isValid(input: rule.wrappedValue.input,
-                                        match: rule.wrappedValue.match)
-        return HStack(spacing: 14) {
-            Toggle("", isOn: rule.isEnabled)
-                .toggleStyle(.switch)
-                .labelsHidden()
-            HStack(spacing: 10) {
-                Text(rule.wrappedValue.input)
-                Image(systemName: "arrow.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(scheme.accentStart.color)
-                Text(rule.wrappedValue.match)
-            }
-            .font(.system(.callout, design: .monospaced))
-            .foregroundStyle(valid ? Color.white.opacity(0.88) : Color.red)
-            Spacer()
-            Button {
-                rules.removeAll { $0.id == rule.wrappedValue.id }
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.tertiary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.vertical, 2)
-    }
-
-    private var addRow: some View {
-        HStack(spacing: 10) {
-            ruleField("din", text: $newInput)
-            Image(systemName: "arrow.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(scheme.accentStart.color)
-            ruleField("ding", text: $newMatch)
-            Button {
-                addRuleFromFields()
-            } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(newRuleIsValid ? scheme.accentStart.color : Color.white.opacity(0.25))
-            }
-            .buttonStyle(.plain)
-            .disabled(!newRuleIsValid)
-        }
-    }
-
-    private func ruleField(_ placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text)
-            .font(.system(.callout, design: .monospaced))
-            .textFieldStyle(.plain)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.38)))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.09), lineWidth: 1))
-            .frame(width: 132)
-            .onSubmit(addRuleFromFields)
-    }
-
-    private func addRuleFromFields() {
-        guard newRuleIsValid else { return }
-        rules.append(SpellerRule(input: newInput.trimmingCharacters(in: .whitespaces),
-                                 match: newMatch.trimmingCharacters(in: .whitespaces)))
-        newInput = ""
-        newMatch = ""
-    }
-
-    // MARK: ASCII passthrough (D23)
-
-    private var asciiCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("ASCII PASS")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
-            if phrases.isEmpty {
-                Text("No phrases")
-                    .font(.callout)
-                    .foregroundStyle(.tertiary)
-            }
-            ForEach(phrases, id: \.self) { phrase in
-                HStack(spacing: 14) {
-                    Text(phrase)
-                        .font(.system(.callout, design: .monospaced))
-                        .foregroundStyle(RimeSpellerPatch.isValidAsciiPhrase(phrase)
-                                         ? Color.white.opacity(0.88) : Color.red)
-                    Spacer()
-                    Button {
-                        phrases.removeAll { $0 == phrase }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.tertiary)
+        Page {
+            Rows {
+                ForEach($rules) { $rule in
+                    HStack(spacing: 12) {
+                        Spelling(input: rule.input, match: rule.match)
+                            .foregroundStyle(SpellerRule.isValid(input: rule.input, match: rule.match)
+                                             ? AnyShapeStyle(.primary) : AnyShapeStyle(.red))
+                            .opacity(rule.isEnabled ? 1 : 0.45)
+                        Spacer(minLength: 0)
+                        IconButton(symbol: "xmark", name: "Delete") {
+                            rules.removeAll { $0.id == rule.id }
+                        }
+                        Toggle("\(rule.input) for \(rule.match)", isOn: $rule.isEnabled)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
                     }
-                    .buttonStyle(.plain)
                 }
-                .padding(.vertical, 2)
+                HStack(spacing: 8) {
+                    Field(placeholder: "lin", text: $input, scheme: scheme, isCode: true)
+                        .frame(width: 130)
+                    Arrow()
+                    Field(placeholder: "ling", text: $match, scheme: scheme, isCode: true)
+                        .frame(width: 130)
+                    Button("Add", action: addRule)
+                        .buttonStyle(PaneButtonStyle(accent: scheme))
+                        .disabled(newRule == nil)
+                }
+                .onSubmit(addRule)
+                .padding(.vertical, 10)
             }
-            HStack(spacing: 10) {
-                phraseField("e.g.", text: $newPhrase)
-                Button {
-                    let trimmed = newPhrase.trimmingCharacters(in: .whitespaces)
-                    guard newPhraseIsValid, !phrases.contains(trimmed) else { return }
-                    phrases.append(trimmed)
-                    newPhrase = ""
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(newPhraseIsValid ? scheme.accentStart.color : Color.white.opacity(0.25))
+            PageSection(title: "Stays as typed") {
+                Rows {
+                    ForEach(phrases, id: \.self) { phrase in
+                        HStack(spacing: 12) {
+                            Text(phrase)
+                                .fontDesign(.monospaced)
+                                .foregroundStyle(RimeSpellerPatch.isValidAsciiPhrase(phrase)
+                                                 ? AnyShapeStyle(.primary) : AnyShapeStyle(.red))
+                            Spacer(minLength: 0)
+                            IconButton(symbol: "xmark", name: "Delete") {
+                                phrases.removeAll { $0 == phrase }
+                            }
+                        }
+                        .padding(.trailing, -IconButton.inset)
+                    }
+                    HStack(spacing: 8) {
+                        Field(placeholder: "a.m.", text: $phrase, scheme: scheme, isCode: true)
+                            .frame(width: 130)
+                        Button("Add", action: addPhrase)
+                            .buttonStyle(PaneButtonStyle(accent: scheme))
+                            .disabled(newPhrase == nil)
+                    }
+                    .onSubmit(addPhrase)
+                    .padding(.vertical, 10)
                 }
-                .buttonStyle(.plain)
-                .disabled(!newPhraseIsValid)
             }
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
+        .onChange(of: rules) { SettingsStore.saveSpellerRules(rules) }
+        .onChange(of: phrases) { SettingsStore.saveAsciiPhrases(phrases) }
     }
 
-    private func phraseField(_ placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text)
-            .font(.system(.callout, design: .monospaced))
-            .textFieldStyle(.plain)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.38)))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.09), lineWidth: 1))
-            .frame(width: 132)
-            .onSubmit {
-                let trimmed = newPhrase.trimmingCharacters(in: .whitespaces)
-                guard newPhraseIsValid, !phrases.contains(trimmed) else { return }
-                phrases.append(trimmed)
-                newPhrase = ""
-            }
+    private func addRule() {
+        guard let newRule else { return }
+        rules.append(newRule)
+        input = ""
+        match = ""
+    }
+
+    private func addPhrase() {
+        guard let newPhrase else { return }
+        phrases.append(newPhrase)
+        phrase = ""
+    }
+}
+
+private struct Spelling: View {
+    let input: String
+    let match: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(input)
+            Arrow()
+            Text(match)
+        }
+        .fontDesign(.monospaced)
+    }
+}
+
+private struct Arrow: View {
+    var body: some View {
+        Image(systemName: "arrow.right")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("for")
     }
 }

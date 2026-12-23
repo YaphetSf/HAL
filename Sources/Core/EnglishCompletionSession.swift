@@ -36,11 +36,7 @@ final class EnglishCompletionSession {
         }
         switch event.keyCode {
         case 0x30: // Tab
-            guard visible, let selection, selection.length == 0,
-                  selection.location != NSNotFound,
-                  selection.location == expectedCaretLocation,
-                  selection.location >= prefix.utf16.count,
-                  let suggestion = highlightedSuggestion else {
+            guard visible, let range = prefixRange(selection: selection) else {
                 reset()
                 return .passThrough
             }
@@ -48,10 +44,7 @@ final class EnglishCompletionSession {
                 highlightedIndex = (highlightedIndex + 1) % suggestions.count
                 return .showSuggestions
             }
-            let range = NSRange(location: selection.location - prefix.utf16.count,
-                                length: prefix.utf16.count)
-            reset()
-            return .replace(text: suggestion, range: range)
+            return accept(highlightedIndex, replacing: range)
         case 0x35: // Escape
             reset()
             return visible ? .dismiss : .passThrough
@@ -61,6 +54,29 @@ final class EnglishCompletionSession {
         default:
             return nil
         }
+    }
+
+    /// A click on a suggestion.
+    func pick(_ index: Int, selection: NSRange?) -> SuggestionKeyAction? {
+        guard suggestions.indices.contains(index), let range = prefixRange(selection: selection)
+        else { return nil }
+        return accept(index, replacing: range)
+    }
+
+    private func accept(_ index: Int, replacing range: NSRange) -> SuggestionKeyAction {
+        let suggestion = suggestions[index]
+        reset()
+        return .replace(text: suggestion, range: range)
+    }
+
+    /// Where the typed part of the word stands, or nil if the caret is no longer behind it.
+    private func prefixRange(selection: NSRange?) -> NSRange? {
+        guard !suggestions.isEmpty, let selection, selection.length == 0,
+              selection.location != NSNotFound,
+              selection.location == expectedCaretLocation,
+              selection.location >= prefix.utf16.count
+        else { return nil }
+        return NSRange(location: selection.location - prefix.utf16.count, length: prefix.utf16.count)
     }
 
     /// Records one ASCII letter (or an apostrophe inside a word) before the host inserts it.
@@ -115,11 +131,6 @@ final class EnglishCompletionSession {
         }
         suggestions = accepted
         highlightedIndex = 0
-    }
-
-    var highlightedSuggestion: String? {
-        guard suggestions.indices.contains(highlightedIndex) else { return nil }
-        return suggestions[highlightedIndex]
     }
 
     func reset() {

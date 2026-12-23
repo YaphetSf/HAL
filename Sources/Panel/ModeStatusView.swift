@@ -11,19 +11,23 @@ struct ModeStatusView: View {
     /// Fixed so the menu bar does not reflow every time the mode changes.
     static let width: CGFloat = 48
 
+    /// Asked at every change. Off screen, as in a full-screen app, there is nobody to
+    /// animate for, and SwiftUI would run the frames back to back.
+    let isOnScreen: () -> Bool
+
     private let state = ModeState.shared
     private let peripherals = PeripheralBatteryMonitor.shared
 
     var body: some View {
         let isAscii = state.isAscii
         let isActive = state.isActive
-        let lowBattery = peripherals.hasLowBattery
         let label = isAscii ? (state.englishProfile == .assist ? "EN+" : "EN") : "中"
         let holder = isActive ? nil : state.secureInputHolder
         let holderIcon = holder?.icon
         // App icons carry their own margin, so they need 2pt more to match the mark.
         let markSide: CGFloat = holderIcon == nil ? 14 : 16
         let markIsLive = isActive || holderIcon != nil
+        let animation: Animation? = isOnScreen() ? .snappy(duration: 0.22) : nil
 
         HStack(spacing: 4) {
             if let mark = holderIcon ?? BrandMark.menuBarImage {
@@ -34,7 +38,7 @@ struct ModeStatusView: View {
                     .frame(width: markSide, height: markSide)
                     .saturation(markIsLive ? 1 : 0.25)
                     .overlay(alignment: .topTrailing) {
-                        if lowBattery {
+                        if peripherals.hasLowBattery {
                             Circle()
                                 .fill(Color.red)
                                 .frame(width: 5, height: 5)
@@ -52,17 +56,10 @@ struct ModeStatusView: View {
         }
         .frame(width: Self.width)
         .frame(maxHeight: .infinity)
-        .animation(.snappy(duration: 0.22), value: isAscii)
-        .animation(.snappy(duration: 0.22), value: state.englishProfile)
-        .animation(.snappy(duration: 0.22), value: isActive)
-        .animation(.snappy(duration: 0.22), value: holder?.pid)
-        .accessibilityElement()
-        .accessibilityLabel((isActive
-            ? (isAscii
-                ? (state.englishProfile == .assist ? "HAL, English Assist" : "HAL, English Direct")
-                : "HAL, Chinese")
-            : (holder.map { "HAL, secure input held by \($0.name)" } ?? "HAL, not the current input source"))
-            + (lowBattery ? ", low battery" : ""))
-        .accessibilityAddTraits(.isButton)
+        .animation(animation, value: isAscii)
+        .animation(animation, value: state.englishProfile)
+        .animation(animation, value: isActive)
+        .animation(animation, value: holder?.pid)
+        .accessibilityHidden(true)
     }
 }

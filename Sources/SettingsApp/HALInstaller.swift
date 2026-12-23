@@ -143,25 +143,14 @@ struct HALDittoPayloadExtractor: HALInputPayloadExtracting {
 }
 
 enum HALBundleDeployer {
+    /// Both bundles are unpacked and checked before either installed one is touched.
     static func deploy<Extractor: HALInputPayloadExtracting>(
         context: HALInstallationContext,
-        extractor: Extractor
+        extractor: Extractor,
+        verify: (URL) throws -> Void = { _ in }
     ) throws {
         let fileManager = FileManager()
         guard fileManager.fileExists(atPath: context.payloadArchiveURL.path) else {
-            throw HALInstallationError.missingPayload
-        }
-
-        if !context.isRunningFromInstalledApp {
-            try replaceBundle(from: context.sourceAppURL,
-                              at: context.installedAppURL,
-                              fileManager: fileManager)
-        }
-
-        let installedPayload = context.installedAppURL
-            .appendingPathComponent("Contents/Resources")
-            .appendingPathComponent(HALInstallationContext.payloadName)
-        guard fileManager.fileExists(atPath: installedPayload.path) else {
             throw HALInstallationError.missingPayload
         }
 
@@ -172,13 +161,20 @@ enum HALBundleDeployer {
         try fileManager.createDirectory(at: extractionRoot, withIntermediateDirectories: false)
         defer { try? fileManager.removeItem(at: extractionRoot) }
 
-        let extractedInput = try extractor.extract(archiveURL: installedPayload,
+        let extractedInput = try extractor.extract(archiveURL: context.payloadArchiveURL,
                                                    to: extractionRoot)
         guard fileManager.fileExists(atPath: extractedInput.path),
               HALBundleVersion.read(from: extractedInput)
-                == HALBundleVersion.read(from: context.installedAppURL)
+                == HALBundleVersion.read(from: context.sourceAppURL)
         else { throw HALInstallationError.invalidPayload }
+        try verify(context.sourceAppURL)
+        try verify(extractedInput)
 
+        if !context.isRunningFromInstalledApp {
+            try replaceBundle(from: context.sourceAppURL,
+                              at: context.installedAppURL,
+                              fileManager: fileManager)
+        }
         try replaceBundle(from: extractedInput,
                           at: context.installedInputURL,
                           fileManager: fileManager)
@@ -285,21 +281,18 @@ enum HALSystemInstaller {
         "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
     static func install(context: HALInstallationContext) throws {
-        try HALCommand.run("/usr/bin/killall", arguments: ["HAL_input"], allowFailure: true)
-        try HALBundleDeployer.deploy(context: context, extractor: HALDittoPayloadExtractor())
-
-        try HALCommand.run("/usr/bin/codesign", arguments: [
-            "--verify", "--deep", "--strict", context.installedAppURL.path
-        ])
-        try HALCommand.run("/usr/bin/codesign", arguments: [
-            "--verify", "--deep", "--strict", context.installedInputURL.path
-        ])
+        try HALBundleDeployer.deploy(context: context, extractor: HALDittoPayloadExtractor()) { bundle in
+            try HALCommand.run("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", bundle.path])
+        }
         try HALCommand.run("/usr/bin/xattr", arguments: [
             "-dr", "com.apple.quarantine", context.installedAppURL.path
         ], allowFailure: true)
         try HALCommand.run("/usr/bin/xattr", arguments: [
             "-dr", "com.apple.quarantine", context.installedInputURL.path
         ], allowFailure: true)
+        // Only now that the new one is in place: any text field may start HAL again, and it
+        // must not find the old one.
+        try inputMethod(context, "--quit")
 
         try HALCommand.run(launchServices, arguments: ["-f", context.installedAppURL.path],
                            allowFailure: true)
@@ -308,10 +301,8 @@ enum HALSystemInstaller {
         try unregisterStrays(bundleID: HALInstallationContext.inputMethodBundleID,
                              allowedURL: context.installedInputURL)
 
-        let inputExecutable = context.installedInputURL
-            .appendingPathComponent("Contents/MacOS/HAL_input").path
-        try HALCommand.run(inputExecutable, arguments: ["--register"])
-        try HALCommand.run("/usr/bin/open", arguments: [context.installedInputURL.path],
+        try inputMethod(context, "--register")
+        try HALCommand.run("/usr/bin/open", arguments: ["-g", context.installedInputURL.path],
                            allowFailure: true)
         try assertSoleOwner(bundleID: HALInstallationContext.controlCenterBundleID,
                             allowedURL: context.installedAppURL)
@@ -320,15 +311,25 @@ enum HALSystemInstaller {
     }
 
     static func uninstall(context: HALInstallationContext) throws {
-        try HALCommand.run("/usr/bin/killall", arguments: ["HAL_input"], allowFailure: true)
-        try HALCommand.run("/usr/bin/hidutil", arguments: [
-            "property", "--set", #"{"UserKeyMapping":[]}"#
-        ], allowFailure: true)
+        // Off the list first, or a text field could start HAL again in the middle of this.
+        try inputMethod(context, "--disable", allowFailure: true)
+        try inputMethod(context, "--quit", allowFailure: true)
         try HALCommand.run(launchServices, arguments: ["-u", context.installedInputURL.path],
                            allowFailure: true)
         try HALCommand.run(launchServices, arguments: ["-u", context.installedAppURL.path],
                            allowFailure: true)
         try HALBundleDeployer.removeInstalledBundles(context: context)
+        // HAL hands the keys back when it quits; this is for one that had to be killed.
+        try HALCommand.run("/usr/bin/hidutil", arguments: [
+            "property", "--set", #"{"UserKeyMapping":[]}"#
+        ], allowFailure: true)
+    }
+
+    private static func inputMethod(_ context: HALInstallationContext, _ command: String,
+                                    allowFailure: Bool = false) throws {
+        let executable = context.installedInputURL.appendingPathComponent("Contents/MacOS/HAL_input").path
+        guard !allowFailure || FileManager.default.isExecutableFile(atPath: executable) else { return }
+        try HALCommand.run(executable, arguments: [command], allowFailure: allowFailure)
     }
 
     static func launchInstalledApp(context: HALInstallationContext, newInstance: Bool) throws {

@@ -116,6 +116,7 @@ xcodebuild -project "$PROJECT.xcodeproj" -scheme "$SCHEME" -configuration Releas
   -derivedDataPath "$DERIVED" \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=NO ENABLE_HARDENED_RUNTIME=YES \
   CODE_SIGN_IDENTITY="$IDENTITY" CODE_SIGN_STYLE=Manual \
+  CURRENT_PROJECT_VERSION="$(git rev-list --count HEAD)" \
   -quiet build 2>&1 | { grep -v DVTDeviceOperation || true; }
 
 PRODUCTS="$DERIVED/Build/Products/Release"

@@ -4,96 +4,204 @@ import RimeBridge
 
 private let log = Logger(subsystem: "com.hal.inputmethod", category: "engine")
 
-/// One librime session, owned by one input controller.
+/// One librime session. Everything HAL needs from librime about a composition goes through
+/// here; the process itself, its deployment and its files are `RimeRuntime`'s.
 ///
 /// Every `RIME_STRUCT` librime fills in has to be freed through librime's matching free
 /// function, so each read below is paired with one.
 final class RimeEngine: InputEngine {
-    private var sessionID: RimeSessionId = 0
+    /// The input method's only session: one client composes at a time (D32), and it keeps the
+    /// dictionary in memory between clients. Main-thread only, like `RimeRuntime.api`.
+    nonisolated(unsafe) static let shared = RimeEngine()
 
-    init() {
-        createSession()
-    }
+    private var sessionID: RimeSessionId = 0
 
     deinit {
         guard sessionID != 0, let api = RimeRuntime.api else { return }
         _ = api.destroy_session(sessionID)
     }
 
-    func process(keysym: Int32, modifiers: Int32) -> EngineState? {
-        guard let api = RimeRuntime.api else { return nil }
-        guard ensureSession(api) else { return nil }
-        guard api.process_key(sessionID, keysym, modifiers) != 0 else { return nil }
-        return readState(api)
+    func process(keysym: Int32, modifiers: Int32) -> EngineUpdate? {
+        guard let api = readyAPI(), api.process_key(sessionID, keysym, modifiers) != 0 else { return nil }
+        return read(api)
     }
 
-    func selectCandidate(onPageIndex index: Int) -> EngineState? {
-        guard let api = RimeRuntime.api else { return nil }
-        guard ensureSession(api) else { return nil }
-        guard api.select_candidate_on_current_page(sessionID, index) != 0 else { return nil }
-        return readState(api)
+    func candidates(from index: Int, count: Int) -> [Candidate] {
+        guard let api = readyAPI() else { return [] }
+        var iterator = RimeCandidateListIterator()
+        guard api.candidate_list_from_index(sessionID, &iterator, Int32(index)) != 0 else { return [] }
+        defer { api.candidate_list_end(&iterator) }
+        var candidates: [Candidate] = []
+        while candidates.count < count, api.candidate_list_next(&iterator) != 0 {
+            let item = iterator.candidate
+            candidates.append(Candidate(text: item.text.map { String(cString: $0) } ?? "",
+                                        comment: item.comment.map { String(cString: $0) }))
+        }
+        return candidates
     }
 
-    func deleteCandidate(onPageIndex index: Int) -> EngineState? {
-        guard let api = RimeRuntime.api else { return nil }
-        guard ensureSession(api) else { return nil }
-        // librime answers true whether or not there was a learned entry to forget.
-        _ = api.delete_candidate_on_current_page(sessionID, index)
-        return readState(api)
+    func highlight(_ index: Int) -> EngineUpdate {
+        guard let api = readyAPI() else { return .idle }
+        _ = api.highlight_candidate(sessionID, index)
+        return read(api)
     }
 
-    func setAsciiMode(_ enabled: Bool) {
-        guard let api = RimeRuntime.api, sessionID != 0 else { return }
-        api.set_option(sessionID, "ascii_mode", enabled ? 1 : 0)
+    func select(_ index: Int) -> EngineUpdate {
+        guard let api = readyAPI() else { return .idle }
+        _ = api.select_candidate(sessionID, index)
+        return read(api)
     }
 
-    func clear() {
-        guard let api = RimeRuntime.api, sessionID != 0 else { return }
+    func commit(_ word: String) -> EngineUpdate {
+        guard let api = readyAPI() else { return EngineUpdate(commitText: word) }
+        let position = position(api)
         api.clear_composition(sessionID)
+        // Letters behind the caret were not part of the choice and go on being composed.
+        if !position.after.isEmpty { _ = api.set_input(sessionID, position.after) }
+        var update = read(api)
+        update.commitText = position.picked + word
+        return update
+    }
+
+    // MARK: - What librime learned
+
+    /// Composes `word` once from the letters of `input`, so that librime learns it with the
+    /// reading it finds there and uses it in sentences from then on (D25).
+    /// - Returns: false when librime offers the word there by itself, or cannot spell it.
+    func teach(_ word: String, input: String) -> Bool {
+        guard let api = readyAPI(), api.set_input(sessionID, input) != 0 else { return false }
+        defer { finishLearning(api) }
+        guard !candidates(from: 0, count: InputSession.fetchSize).contains(where: { $0.text == word })
+        else { return false }
+
+        var rest = Substring(word)
+        while !rest.isEmpty {
+            // Homophones of a single syllable run into the hundreds.
+            let match = candidates(from: 0, count: 400).enumerated()
+                .filter { !$0.element.text.isEmpty && rest.hasPrefix($0.element.text) }
+                .max { $0.element.text.count < $1.element.text.count }
+            guard let match else { return false }
+            let update = select(match.offset)
+            rest = rest.dropFirst(match.element.text.count)
+            if rest.isEmpty { return update.commitText == word }
+            guard update.composition != nil else { return false }
+        }
+        return false
+    }
+
+    func forget(_ word: String, input: String) {
+        guard let api = readyAPI(), api.set_input(sessionID, input) != 0 else { return }
+        defer { finishLearning(api) }
+        guard let index = candidates(from: 0, count: 400).firstIndex(where: { $0.text == word }) else { return }
+        // librime answers true whether or not there was a learned entry to forget.
+        _ = api.delete_candidate(sessionID, index)
+    }
+
+    /// Brings librime's own dictionary in line with the added words: teaches the new ones and
+    /// forgets those it only knew because of HAL. Only while nobody is composing (D33).
+    func alignWords() {
+        let words = AddedWords.load()
+        let stillAdded = Set(words.map(\.word))
+        for gone in Self.taught where !stillAdded.contains(gone.word) {
+            forget(gone.word, input: gone.input)
+        }
+        for word in words where word.taught == nil {
+            // Settled before it is tried: a word that takes librime down must not do so again
+            // at every start.
+            AddedWords.settle(word, taught: false)
+            // Deleted and put back since the last time: librime still has it from HAL.
+            let isStillTaught = Self.taught.contains { $0.id == word.id }
+            if isStillTaught || teach(word.word, input: word.input) { AddedWords.settle(word, taught: true) }
+        }
+        Self.taught = AddedWords.load().filter { $0.taught == true }
+    }
+
+    /// As of the last `alignWords`, to notice the ones the control center has since removed.
+    nonisolated(unsafe) private static var taught: [AddedWord] = []
+
+    /// The first word after a start would otherwise wait for the dictionary to be read in.
+    func warmUp() {
+        guard let api = readyAPI() else { return }
+        _ = api.set_input(sessionID, "nihao")
+        _ = candidates(from: 0, count: InputSession.fetchSize)
+        api.clear_composition(sessionID)
+    }
+
+    /// librime keeps the last thing it learned open for a moment, so that ⌫ right after a
+    /// commit takes it back. An idle key it has no use for makes it final.
+    private func finishLearning(_ api: RimeApi) {
+        api.clear_composition(sessionID)
+        _ = takeCommit(api)
+        _ = api.process_key(sessionID, RimeKey.Keysym.ret, 0)
     }
 
     // MARK: - Session
 
-    private func createSession() {
-        guard let api = RimeRuntime.api else { return }
+    /// The API with a live session behind it. A redeploy drops every session (D33);
+    /// rebuilding one costs at most a composition, which beats any alternative (D13).
+    private func readyAPI() -> RimeApi? {
+        guard let api = RimeRuntime.api else { return nil }
+        if sessionID != 0, api.find_session(sessionID) != 0 { return api }
         sessionID = api.create_session()
-        if sessionID == 0 {
+        guard sessionID != 0 else {
             log.error("could not create a rime session")
+            return nil
         }
-    }
-
-    /// A session can go stale when librime redeploys. Rebuilding it costs one composition,
-    /// which beats any of the alternatives (D13).
-    private func ensureSession(_ api: RimeApi) -> Bool {
-        if sessionID != 0, api.find_session(sessionID) != 0 { return true }
-        log.info("rime session \(self.sessionID) is stale, recreating")
-        createSession()
-        return sessionID != 0
+        return api
     }
 
     // MARK: - Reading state
 
-    private func readState(_ api: RimeApi) -> EngineState {
-        var state = EngineState.idle
-        state.commitText = takeCommit(api)
-
+    private func read(_ api: RimeApi) -> EngineUpdate {
+        var update = EngineUpdate(commitText: takeCommit(api))
         var context = RimeContext()
         rimeStructInit(&context)
-        guard api.get_context(sessionID, &context) != 0 else { return state }
+        guard api.get_context(sessionID, &context) != 0 else { return update }
         defer { _ = api.free_context(&context) }
+        guard context.composition.length > 0, let preedit = context.composition.preedit else { return update }
 
-        if context.composition.length > 0, let preedit = context.composition.preedit {
-            let text = String(cString: preedit)
-            state.composition = Composition(text: text,
-                                            cursor: Self.utf16Offset(ofUTF8Byte: Int(context.composition.cursor_pos),
-                                                                     in: text))
-        }
-        state.candidates = candidates(in: context.menu)
-        state.highlightedIndex = Int(context.menu.highlighted_candidate_index)
-        state.page = EngineState.Page(index: Int(context.menu.page_no),
-                                      hasPrev: context.menu.page_no > 0,
-                                      hasNext: context.menu.is_last_page == 0)
-        return state
+        let text = String(cString: preedit)
+        let cursor = Int(context.composition.cursor_pos)
+        update.composition = Composition(text: text, cursor: Self.utf16Offset(ofUTF8Byte: cursor, in: text))
+        update.input = position(api).input
+        update.highlightedIndex = Int(context.menu.page_no * context.menu.page_size
+                                      + context.menu.highlighted_candidate_index)
+        update.coversInput = Int(context.composition.sel_end) == cursor
+        return update
+    }
+
+    /// Where the candidates stand in what was typed.
+    private struct Position {
+        /// Text that part of the input has already been turned into.
+        var picked = ""
+        /// The letters the candidates stand for.
+        var input = ""
+        /// Letters behind the caret.
+        var after = ""
+    }
+
+    /// librime reports what the candidates cover in terms of the preedit, HAL needs it in
+    /// letters typed. Behind the last pick the preedit is still one character per letter plus
+    /// the spaces between syllables, so counting back from the end finds where they start.
+    private func position(_ api: RimeApi) -> Position {
+        var context = RimeContext()
+        rimeStructInit(&context)
+        guard api.get_context(sessionID, &context) != 0 else { return Position() }
+        defer { _ = api.free_context(&context) }
+        guard let preedit = context.composition.preedit,
+              let typed = api.get_input(sessionID).map({ Array(String(cString: $0).utf8) })
+        else { return Position() }
+
+        let shown = Array(String(cString: preedit).utf8)
+        let start = min(max(0, Int(context.composition.sel_start)), shown.count)
+        let unpicked = shown[start...].count { $0 != UInt8(ascii: " ") }
+        let begin = start == 0 ? 0 : max(0, typed.count - unpicked)
+        let caret = min(Int(api.get_caret_pos(sessionID)), typed.count)
+        // With the caret in front of everything librime offers candidates for all of it.
+        let end = caret > begin ? caret : typed.count
+        return Position(picked: String(decoding: shown[..<start], as: UTF8.self),
+                        input: String(decoding: typed[begin..<end], as: UTF8.self),
+                        after: String(decoding: typed[end...], as: UTF8.self))
     }
 
     private func takeCommit(_ api: RimeApi) -> String? {
@@ -112,14 +220,5 @@ final class RimeEngine: InputEngine {
         guard byte > 0 else { return 0 }
         guard byte < bytes.count else { return text.utf16.count }
         return String(decoding: bytes[0..<byte], as: UTF8.self).utf16.count
-    }
-
-    private func candidates(in menu: RimeMenu) -> [Candidate] {
-        guard let list = menu.candidates, menu.num_candidates > 0 else { return [] }
-        return (0..<Int(menu.num_candidates)).map { index in
-            let item = list[index]
-            return Candidate(text: item.text.map { String(cString: $0) } ?? "",
-                             comment: item.comment.map { String(cString: $0) })
-        }
     }
 }

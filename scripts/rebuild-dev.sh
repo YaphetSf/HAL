@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Dev loop: rebuild -> ad-hoc sign -> staged bundle replacement -> restart.
+# Dev loop: rebuild -> ad-hoc sign -> staged bundle replacement -> restart -> check that the
+# new build is the one running.
 #
 # The canonical install locations stay at the same paths after every rebuild, so Launch
 # Services + Text Input Manager keep resolving the bundle ID to the live binary and no
@@ -19,7 +20,8 @@ APP_NAME=HAL_input
 CONTROL_CENTER=HAL
 CONFIG="${CONFIG:-Release}"
 DERIVED="$ROOT/.build/DerivedData"
-DEST="$HOME/Library/Input Methods"
+INPUT_DEST="$HOME/Library/Input Methods/$APP_NAME.app"
+CONTROL_CENTER_DEST="$HOME/Applications/$CONTROL_CENTER.app"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 command -v xcodegen >/dev/null 2>&1 || { echo "xcodegen missing" >&2; exit 1; }
@@ -35,52 +37,56 @@ xcodebuild -project "$PROJECT.xcodeproj" -scheme "$SCHEME" -configuration "$CONF
   -destination 'generic/platform=macOS' \
   -derivedDataPath "$DERIVED" \
   CODE_SIGN_IDENTITY="$IDENTITY" CODE_SIGN_STYLE=Manual \
+  CURRENT_PROJECT_VERSION="$(git rev-list --count HEAD)" \
   OTHER_CODE_SIGN_FLAGS="--timestamp=none" \
   -quiet build 2>&1 | { grep -v "DVTDeviceOperation" || true; }
 
 INPUT_APP="$DERIVED/Build/Products/$CONFIG/$APP_NAME.app"
-[ -d "$INPUT_APP" ] || { echo "missing build product: $INPUT_APP" >&2; exit 1; }
-
 CONTROL_CENTER_BUILD="$DERIVED/Build/Products/$CONFIG/$CONTROL_CENTER.app"
-CONTROL_CENTER_DEST="$HOME/Applications/$CONTROL_CENTER.app"
+for product in "$INPUT_APP" "$CONTROL_CENTER_BUILD"; do
+  [ -d "$product" ] || { echo "missing build product: $product" >&2; exit 1; }
+done
 
-# `ditto source existing.app` merges bundles and leaves obsolete resources behind. That
-# invalidates the resource seal (and once left a stale miku.svg in HAL_input). Build a
-# complete sibling first, verify it, then replace the exact installed bundle.
-install_bundle() {
-  local source="$1"
-  local target="$2"
-  local staging="${target}.hal-staging"
+# A bundle is built up beside the installed one, checked, and swapped in by renaming. ditto
+# into an existing bundle would merge the two, leave obsolete resources behind and break the
+# seal (it once left a stale miku.svg in HAL_input).
+stage_bundle() {
+  local source="$1" target="$2"
+  mkdir -p "$(dirname "$target")"
+  rm -rf "$target.hal-staging"
+  ditto "$source" "$target.hal-staging"
+  codesign --verify --deep --strict "$target.hal-staging"
+}
 
-  rm -rf "$staging"
-  ditto "$source" "$staging"
-  codesign --verify --deep --strict "$staging"
-  rm -rf "$target"
-  mv "$staging" "$target"
+swap_bundle() {
+  local target="$1"
+  rm -rf "$target.hal-old"
+  if [ -d "$target" ]; then mv "$target" "$target.hal-old"; fi
+  if ! mv "$target.hal-staging" "$target"; then
+    if [ -d "$target.hal-old" ]; then mv "$target.hal-old" "$target"; fi
+    return 1
+  fi
 }
 
 # The control center ships HAL_input as a payload for its repair/update flow. Refresh it
 # on every rebuild so the carried binary matches the one we just installed.
-if [ -d "$CONTROL_CENTER_BUILD" ]; then
-  PAYLOAD="$CONTROL_CENTER_BUILD/Contents/Resources/HAL_input.zip"
-  rm -f "$PAYLOAD"
-  ditto -c -k --keepParent --sequesterRsrc "$INPUT_APP" "$PAYLOAD"
-  codesign --force --timestamp=none --options runtime --sign "$IDENTITY" "$CONTROL_CENTER_BUILD"
-fi
+PAYLOAD="$CONTROL_CENTER_BUILD/Contents/Resources/HAL_input.zip"
+rm -f "$PAYLOAD"
+ditto -c -k --keepParent --sequesterRsrc "$INPUT_APP" "$PAYLOAD"
+codesign --force --timestamp=none --options runtime --sign "$IDENTITY" "$CONTROL_CENTER_BUILD"
 
-echo "==> stopping $APP_NAME / $CONTROL_CENTER"
-/usr/bin/killall -q "$APP_NAME" 2>/dev/null || true
-/usr/bin/killall -q "$CONTROL_CENTER" 2>/dev/null || true
+echo "==> staging"
+stage_bundle "$INPUT_APP" "$INPUT_DEST"
+stage_bundle "$CONTROL_CENTER_BUILD" "$CONTROL_CENTER_DEST"
 
-echo "==> installing into $DEST"
-mkdir -p "$DEST"
-install_bundle "$INPUT_APP" "$DEST/$APP_NAME.app"
-
-if [ -d "$CONTROL_CENTER_BUILD" ]; then
-  echo "==> installing $CONTROL_CENTER.app into $HOME/Applications"
-  mkdir -p "$HOME/Applications"
-  install_bundle "$CONTROL_CENTER_BUILD" "$CONTROL_CENTER_DEST"
-fi
+# The running HAL is only stopped once its successor is in place. A text field may start HAL
+# again at any moment, and then it must not find the old one.
+echo "==> installing $INPUT_DEST"
+echo "==> installing $CONTROL_CENTER_DEST"
+swap_bundle "$INPUT_DEST"
+swap_bundle "$CONTROL_CENTER_DEST"
+"$INPUT_DEST/Contents/MacOS/$APP_NAME" --quit com.hal.inputmethod.HAL com.hal.inputmethod.HALSettings
+rm -rf "$INPUT_DEST.hal-old" "$CONTROL_CENTER_DEST.hal-old"
 
 # Every build product carries the same bundle ID as the installed copy, so Launch Services
 # can resolve com.hal.inputmethod.HAL to a DerivedData build and System Settings stops
@@ -103,12 +109,20 @@ unregister_repo_copies() {
 echo "==> unregistering DerivedData copies"
 unregister_repo_copies
 
-[ -d "$CONTROL_CENTER_DEST" ] && "$LSREGISTER" -f "$CONTROL_CENTER_DEST" >/dev/null 2>&1 || true
+"$LSREGISTER" -f "$CONTROL_CENTER_DEST" >/dev/null 2>&1 || true
 
 echo "==> registering input source"
-"$DEST/$APP_NAME.app/Contents/MacOS/$APP_NAME" --register
+"$INPUT_DEST/Contents/MacOS/$APP_NAME" --register
 
 echo "==> launching"
-/usr/bin/open "$DEST/$APP_NAME.app"
-
-echo "Done. Edit and re-run."
+/usr/bin/open -g "$INPUT_DEST"
+for _ in {1..50}; do
+  if pid="$(pgrep -nx "$APP_NAME")"; then
+    version() { /usr/libexec/PlistBuddy -c "Print :$1" "$INPUT_DEST/Contents/Info.plist"; }
+    echo "$APP_NAME $(version CFBundleShortVersionString) ($(version CFBundleVersion)) is running, PID $pid"
+    exit 0
+  fi
+  sleep 0.1
+done
+echo "$APP_NAME is installed but did not start" >&2
+exit 1

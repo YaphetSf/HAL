@@ -2,7 +2,12 @@ import XCTest
 
 /// Runs against the real librime and the vendored rime-ice snapshot. The first run deploys
 /// the full dictionary set into a temporary directory, which takes a while (PLAN.md §6.1).
+///
+/// Most of it goes through `InputSession`, because that is where HAL's list and librime's
+/// have to agree.
 final class RimeEngineTests: XCTestCase {
+    private typealias Keysym = RimeKey.Keysym
+
     private static let userDirectory = FileManager.default.temporaryDirectory
         .appendingPathComponent("HALEngineTests-\(UUID().uuidString)")
     // .../Tests/EngineTests/RimeEngineTests.swift -> repository root
@@ -10,13 +15,14 @@ final class RimeEngineTests: XCTestCase {
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("Rime/rime-ice")
 
-    /// Points SettingsStore at the throwaway directory so `prepareUserDirectory` derives the
-    /// fuzzy patch from test state, never from the developer's real Settings.json.
+    private var session: InputSession!
+
+    /// Points SettingsStore at the throwaway directory so the patch is derived from test
+    /// state, never from the developer's real Settings.json.
     override class func setUp() {
         super.setUp()
         SettingsStore.directoryOverride = userDirectory
-        RimeRuntime.start(sharedDataDir: sharedDataDirectory,
-                          userDataDir: userDirectory)
+        RimeRuntime.start(sharedDataDir: sharedDataDirectory, userDataDir: userDirectory)
     }
 
     override class func tearDown() {
@@ -25,269 +31,334 @@ final class RimeEngineTests: XCTestCase {
         super.tearDown()
     }
 
+    override func setUp() {
+        SettingsStore.saveCandidatePageSize(UserSettings.defaultCandidatePageSize)
+        session = InputSession(engine: RimeEngine.shared)
+    }
+
+    override func tearDown() {
+        press(Keysym.escape)
+        AddedWords.save([])
+        RemovedWords.save(RemovedWords.defaults)
+    }
+
+    @discardableResult
+    private func type(_ text: String) -> EngineState? {
+        text.map { character in
+            session.handle(RimeKey(keysym: Int32(character.asciiValue!),
+                                   mask: character.isUppercase ? RimeKey.Mask.shift : 0)).state
+        }.last ?? nil
+    }
+
+    @discardableResult
+    private func press(_ keysym: Int32, _ mask: Int32 = 0) -> EngineState? {
+        session.handle(RimeKey(keysym: keysym, mask: mask)).state
+    }
+
+    private func texts(_ state: EngineState?) -> [String] {
+        state?.candidates.map(\.text) ?? []
+    }
+
+    /// The candidates for `input`, leaving nothing behind.
+    private func offered(_ input: String) -> [String] {
+        let candidates = texts(type(input))
+        press(Keysym.escape)
+        return candidates
+    }
+
+    private func add(_ input: String, _ word: String) throws {
+        AddedWords.add(try XCTUnwrap(AddedWord(input: input, word: word)))
+    }
+
+    // MARK: - Composing
+
     func testRuntimeIsUp() {
         XCTAssertNotNil(RimeRuntime.api, "librime failed to initialize")
     }
 
-    func testNihaoOffersNiHao() throws {
-        let engine = RimeEngine()
-        var state: EngineState?
-        for character in "nihao" {
-            state = engine.process(keysym: Int32(character.unicodeScalars.first!.value), modifiers: 0)
-        }
-        let candidates = try XCTUnwrap(state?.candidates.map(\.text))
-        XCTAssertTrue(candidates.contains("你好"), "expected 你好 among \(candidates)")
-        XCTAssertEqual(state?.composition?.text.replacingOccurrences(of: " ", with: ""), "nihao")
+    func testNihaoOffersNiHao() {
+        let state = type("nihao")
+        XCTAssertEqual(state?.candidates.first?.text, "你好")
+        XCTAssertEqual(state?.composition, Composition(text: "ni hao", cursor: 6))
     }
 
-    func testSpaceCommitsTheFirstCandidate() throws {
-        let engine = RimeEngine()
-        for character in "nihao" {
-            _ = engine.process(keysym: Int32(character.unicodeScalars.first!.value), modifiers: 0)
-        }
-        let state = try XCTUnwrap(engine.process(keysym: 0x20, modifiers: 0))
-        XCTAssertEqual(state.commitText, "你好")
-        XCTAssertNil(state.composition, "composition should be gone after committing")
+    func testSpaceCommitsTheFirstCandidate() {
+        type("nihao")
+        let state = type(" ")
+        XCTAssertEqual(state?.commitText, "你好")
+        XCTAssertNil(state?.composition, "composition should be gone after committing")
     }
 
-    func testClearDropsTheComposition() throws {
-        let engine = RimeEngine()
-        _ = engine.process(keysym: Int32(UInt8(ascii: "n")), modifiers: 0)
-        engine.clear()
-        let state = try XCTUnwrap(engine.process(keysym: Int32(UInt8(ascii: "i")), modifiers: 0))
-        XCTAssertEqual(state.composition?.text, "i")
+    func testFinishCommitsTheLetters() {
+        type("nihao")
+        XCTAssertEqual(session.finish()?.commitText, "nihao")
+        XCTAssertFalse(session.isComposing)
     }
 
-    /// The full D21 flow: without rules, "din" only reaches di+n abbreviations (低能 …);
-    /// after the HAL app Apply & Restart the rule must be deployed and offer ding candidates.
-    func testDinToDingAfterApplyAndRestart() throws {
-        func dinCandidates() throws -> [String] {
-            let engine = RimeEngine()
-            var state: EngineState?
-            for character in "din" {
-                state = engine.process(keysym: Int32(character.unicodeScalars.first!.value), modifiers: 0)
-            }
-            return try XCTUnwrap(state).candidates.map(\.text)
-        }
-
-        let baseline = try dinCandidates()
-        XCTAssertFalse(baseline.contains("定"), "baseline should not offer ding candidates: \(baseline)")
-
-        var rules = SettingsStore.load().spellerRules
-        if let index = rules.firstIndex(where: { $0.match == SpellerRule.dinToDing.match }) {
-            rules[index].isEnabled = true
-        } else {
-            rules.append(SpellerRule(input: SpellerRule.dinToDing.input,
-                                     match: SpellerRule.dinToDing.match))
-        }
-        SettingsStore.saveSpellerRules(rules)
-        RimeSpellerPatch.write(rules: rules, asciiPhrases: UserSettings.defaultAsciiPhrases,
-                               removedWords: RemovedWords.load(), in: Self.userDirectory)
-        RimeRuntime.stop()
-        RimeRuntime.start(sharedDataDir: Self.sharedDataDirectory,
-                          userDataDir: Self.userDirectory)
-
-        let withFuzzy = try dinCandidates()
-        XCTAssertTrue(withFuzzy.contains("定"), "expected ding candidates among \(withFuzzy)")
+    /// Tab and its relatives walk through the syllables, and the candidates are those for
+    /// what is left of the caret.
+    func testCaretMovesBySyllable() {
+        type("nihaoma")
+        let atNi = press(Keysym.tab)
+        XCTAssertEqual(atNi?.composition?.cursor, 2)
+        XCTAssertEqual(atNi?.candidates.first?.text, "你")
+        XCTAssertEqual(press(Keysym.end)?.candidates.first?.text, "你好吗")
+        XCTAssertEqual(press(Keysym.left, RimeKey.Mask.alt)?.candidates.first?.text, "你好")
+        press(Keysym.end)
+        XCTAssertEqual(press(Keysym.backSpace, RimeKey.Mask.control)?.candidates.first?.text, "你好")
     }
 
-    /// D23: with the default pass phrases deployed, "e.g." survives the Chinese punctuator
-    /// verbatim and space commits it as-is.
-    func testEgPassesThroughInChineseMode() throws {
-        let engine = RimeEngine()
-        var state: EngineState?
-        for character in "e.g." {
-            state = engine.process(keysym: Int32(character.unicodeScalars.first!.value), modifiers: 0)
-            XCTAssertNil(state?.commitText, "no partial commit while typing e.g.")
-        }
-        XCTAssertEqual(state?.composition?.text, "e.g.")
-        let committed = try XCTUnwrap(engine.process(keysym: 0x20, modifiers: 0))
-        XCTAssertEqual(committed.commitText, "e.g.")
-        XCTAssertNil(committed.composition)
+    /// The caret librime reports is a byte offset, which stops matching once a part of the
+    /// input has become Chinese.
+    func testPickingPartOfTheInput() throws {
+        let index = try XCTUnwrap(texts(type("zhegejufeng")).firstIndex(of: "这个"))
+        let state = session.pick(onPageIndex: index)
+        XCTAssertEqual(state?.composition, Composition(text: "这个ju feng", cursor: 9))
+        XCTAssertFalse(state?.candidates.isEmpty ?? true)
+        let reopened = try XCTUnwrap(press(Keysym.backSpace))
+        XCTAssertEqual(reopened.candidates[reopened.highlightedIndex].text, "这个",
+                       "⌫ reopens the pick with the highlight on it")
     }
 
-    /// Punctuation outside any pass phrase still commits the Chinese form (D23 regression guard).
-    func testPeriodStillCommitsChinesePunctuation() throws {
-        let engine = RimeEngine()
-        _ = engine.process(keysym: Int32(UInt8(ascii: "h")), modifiers: 0)
-        let state = try XCTUnwrap(engine.process(keysym: Int32(UInt8(ascii: ".")), modifiers: 0))
-        XCTAssertEqual(state.commitText?.hasSuffix("。"), true)
-    }
+    // MARK: - The list belongs to HAL (D32)
 
-    /// M8: select_candidate_on_current_page commits the chosen engine candidate (D23's
-    /// sibling used by the weight boost).
-    func testSelectCandidateOnPageCommitsThatCandidate() throws {
-        let engine = RimeEngine()
-        var state: EngineState?
-        for character in "nihao" {
-            state = engine.process(keysym: Int32(character.unicodeScalars.first!.value), modifiers: 0)
-        }
-        let second = try XCTUnwrap(state?.candidates.dropFirst().first)
-        let committed = try XCTUnwrap(engine.selectCandidate(onPageIndex: 1))
-        XCTAssertEqual(committed.commitText, second.text)
-        XCTAssertNil(committed.composition)
-    }
-
-    /// D25: a weight rule for a word no dictionary librime reads contains — typed here as
-    /// the abbreviation "sch" — puts HAL's own candidate in front of librime's page and
-    /// commits it verbatim, without a user dictionary or a redeploy.
-    func testWeightRuleSuppliesAWordLibrimeCannotProduce() throws {
-        let session = InputSession(engine: RimeEngine(), settings: {
-            UserSettings(spellerRules: [], asciiPhrases: [],
-                         weightedCandidates: [WeightRule(input: "sch", candidate: "schematics")])
-        })
-        var state: EngineState?
-        for character in "sch" {
-            state = session.handle(RimeKey(keysym: Int32(character.unicodeScalars.first!.value),
-                                           mask: 0))
-        }
-        let candidates = try XCTUnwrap(state?.candidates.map(\.text))
-        XCTAssertEqual(candidates.first, "schematics")
-        XCTAssertGreaterThan(candidates.count, 1, "librime's own page stays behind it")
-
-        let committed = try XCTUnwrap(session.handle(RimeKey(keysym: 0x20, mask: 0)))
-        XCTAssertEqual(committed.commitText, "schematics")
-        XCTAssertNil(committed.composition)
-    }
-
-    /// D21: writing `menu/page_size` into the patch and redeploying changes how many
-    /// candidates librime puts on one page — the real end-to-end path for the
-    /// Appearance card's Apply & Restart. Settings are written first, matching what the
-    /// Apply button does before the relaunch (`prepareUserDirectory` re-derives the patch
-    /// from Settings.json on startup). The deterministic artifact is the rebuilt schema in
-    /// the deploy directory, which is exactly what a new rime session reads its page size from.
-    func testPageSizePatchChangesMenuSize() throws {
+    func testDigitPicksWhatIsShownAndNothingElse() {
         SettingsStore.saveCandidatePageSize(3)
-        RimeSpellerPatch.write(rules: [], asciiPhrases: [],
-                               pageSize: SettingsStore.load().candidatePageSize,
-                               removedWords: RemovedWords.load(),
-                               in: Self.userDirectory)
-        RimeRuntime.stop()
-        // Earlier tests in this class have already deployed this directory, and librime is
-        // free to decide the deploy it holds is still current — which leaves the schema
-        // built before the page size existed, carrying rime-ice's own page_size. Dropping
-        // the build directory is what makes this test measure the patch and not that call.
-        try? FileManager.default.removeItem(
-            at: Self.userDirectory.appendingPathComponent("build"))
-        RimeRuntime.start(sharedDataDir: Self.sharedDataDirectory,
-                          userDataDir: Self.userDirectory)
-
-        let builtSchema = Self.userDirectory
-            .appendingPathComponent("build/rime_ice.schema.yaml")
-        let built = try String(contentsOf: builtSchema, encoding: .utf8)
-        let pageLine = try XCTUnwrap(
-            built.split(separator: "\n").first { $0.contains("page_size") })
-        XCTAssertTrue(pageLine.contains("page_size: 3"),
-                      "deployed schema should carry page_size 3, got '\(pageLine)'")
-
-        let engine = RimeEngine()
-        var state: EngineState?
-        for character in "nihao" {
-            state = engine.process(keysym: Int32(character.unicodeScalars.first!.value), modifiers: 0)
-        }
-        let candidates = try XCTUnwrap(state?.candidates)
-        XCTAssertEqual(candidates.count, 3, "page_size 3 should yield 3 candidates, got \(candidates.map(\.text))")
-        XCTAssertEqual(state?.page.hasNext, true)
-
-        // Put the page size back so the deploy this test leaves behind doesn't decide
-        // what a later test in the class starts from.
-        SettingsStore.saveCandidatePageSize(UserSettings.defaultCandidatePageSize)
+        let state = type("nihao")
+        XCTAssertEqual(state?.candidates.count, 3)
+        XCTAssertNil(type("7")?.commitText, "there is no seventh on a page of three")
+        XCTAssertNil(type("0")?.commitText)
+        XCTAssertEqual(type("2")?.commitText, state?.candidates[1].text)
     }
 
-    private func type(_ input: String, into engine: RimeEngine) throws -> [String] {
-        var state: EngineState?
-        for character in input {
-            state = engine.process(keysym: Int32(character.unicodeScalars.first!.value), modifiers: 0)
+    func testPagesFollowTheSettingWithoutARedeploy() {
+        for size in [3, 9] {
+            SettingsStore.saveCandidatePageSize(size)
+            let first = texts(type("shi"))
+            XCTAssertEqual(first.count, size)
+            let second = texts(type("="))
+            XCTAssertEqual(second.count, size)
+            XCTAssertTrue(Set(first).isDisjoint(with: second))
+            XCTAssertEqual(texts(type("-")), first)
+            press(Keysym.escape)
         }
-        return try XCTUnwrap(state).candidates.map(\.text)
     }
 
-    /// D29: the default removed words reach librime as `dictionary_exclude`, so they never
-    /// reach the page and the word rime-ice ranked behind them moves up.
-    func testRemovedWordsAreGone() throws {
+    /// Digits that belong to the input still reach it: amounts, numbers, the calculator.
+    func testDigitsStillExtendWhatTheyAreUsedIn() {
+        let amount = type("R12")
+        XCTAssertEqual(amount?.composition?.text, "R12")
+        XCTAssertFalse(texts(amount).isEmpty)
+        press(Keysym.escape)
+        XCTAssertEqual(offered("cC1+2").first, "3")
+    }
+
+    func testPunctuationActsOnTheHighlightedCandidate() {
+        let shown = texts(type("nihao"))
+        press(Keysym.nextCandidate)
+        XCTAssertEqual(type(",")?.commitText, "\(shown[1])，")
+        type("nihao")
+        press(Keysym.nextCandidate)
+        XCTAssertEqual(type("[")?.commitText, shown[1].first.map(String.init))
+    }
+
+    func testMarkBeyondASCIICommitsFirst() {
+        type("nihao")
+        let reply = session.handle(RimeKey(keysym: Keysym.unicode + 0xA3))
+        XCTAssertEqual(reply.state, EngineState(commitText: "你好"))
+        XCTAssertFalse(reply.isHandled)
+    }
+
+    /// A page of removed words used to come up empty; now the ones behind them move up.
+    func testRemovedWordsLeaveNoHoles() {
+        let all = offered("shi")
+        RemovedWords.save(Array(all.prefix(4)))
+        let left = offered("shi")
+        XCTAssertEqual(left.count, all.count)
+        XCTAssertEqual(left.first, all[4])
+    }
+
+    // MARK: - A separator after a digit
+
+    /// librime holds `,` `.` `:` after a digit until it knows what follows.
+    private func hold(_ separator: String) -> EngineState? {
+        XCTAssertEqual(session.handle(RimeKey(keysym: 0x33)), .pass, "an idle digit is the host app's")
+        let state = type(separator)
+        XCTAssertEqual(state?.composition?.text, separator)
+        XCTAssertEqual(state?.candidates, [])
+        return state
+    }
+
+    func testSeparatorBetweenDigitsStaysHalfWidth() {
+        _ = hold(",")
+        XCTAssertEqual(type("5")?.commitText, ",5")
+    }
+
+    func testCommaBeforeChineseIsFullWidth() {
+        for (separator, committed) in [(",", "，"), (":", "：")] {
+            _ = hold(separator)
+            let state = type("n")
+            XCTAssertEqual(state?.commitText, committed)
+            XCTAssertEqual(state?.composition?.text, "n")
+            press(Keysym.escape)
+        }
+    }
+
+    func testPeriodAfterANumberIsAListMarker() {
+        _ = hold(".")
+        type("wo")
+        XCTAssertEqual(type(" ")?.commitText, ".我")
+    }
+
+    func testHeldSeparatorGivesWayToTheHostApp() {
+        for keysym in [Keysym.ret, Keysym.previousCandidate, Keysym.pageUp, Keysym.tab, Keysym.delete] {
+            _ = hold(",")
+            let reply = session.handle(RimeKey(keysym: keysym))
+            XCTAssertEqual(reply.state?.commitText, ",", String(keysym, radix: 16))
+            XCTAssertFalse(reply.isHandled, String(keysym, radix: 16))
+            XCTAssertFalse(session.isComposing)
+        }
+    }
+
+    // MARK: - ASCII pass phrases (D23)
+
+    /// With the default pass phrases deployed, "e.g." survives the Chinese punctuator
+    /// verbatim and space commits it as-is.
+    func testEgPassesThroughInChineseMode() {
+        for prefix in ["e", ".", "g", "."] {
+            XCTAssertNil(type(prefix)?.commitText, "no partial commit while typing e.g.")
+        }
+        XCTAssertEqual(type(" ")?.commitText, "e.g.")
+    }
+
+    /// The pass phrase layer must not steal ordinary Chinese punctuation.
+    func testPeriodStillPunctuatesOutsidePassPhrases() {
+        type("nihao")
+        XCTAssertEqual(type(".")?.commitText, "你好。")
+    }
+
+    // MARK: - Added words (D25)
+
+    func testAWordNoDictionaryHasIsOfferedAtOnce() throws {
+        try add("sch", "schematics")
+        let state = type("sch")
+        XCTAssertEqual(state?.candidates.first?.text, "schematics")
+        XCTAssertGreaterThan(state?.candidates.count ?? 0, 1, "librime's own list stays behind it")
+        XCTAssertEqual(type(" ")?.commitText, "schematics")
+    }
+
+    /// What teaching is for: the word turns up inside sentences, where a code that has to
+    /// match exactly never would.
+    func testATaughtWordAppearsInSentences() throws {
+        XCTAssertNotEqual(offered("zhegejufengtaikuan").first, "这个锯缝太宽", "precondition")
+        try add("jufeng", "锯缝")
+        try add("sch", "schematics")
+        RimeEngine.shared.alignWords()
+        XCTAssertEqual(AddedWords.load().first { $0.word == "锯缝" }?.taught, true)
+        XCTAssertEqual(AddedWords.load().first { $0.word == "schematics" }?.taught, false,
+                       "it cannot be spelled in pinyin")
+        XCTAssertEqual(offered("zhegejufengtaikuan").first, "这个锯缝太宽")
+
+        // The control center took it back.
+        AddedWords.save([])
+        RimeEngine.shared.alignWords()
+        XCTAssertFalse(offered("jufeng").contains("锯缝"))
+    }
+
+    func testAWordLibrimeOffersAnywayIsNotTaught() throws {
+        try add("nihao", "你好")
+        RimeEngine.shared.alignWords()
+        XCTAssertEqual(AddedWords.load().first?.taught, false)
+    }
+
+    /// Letters behind the caret were not part of the choice.
+    func testCommittingAnAddedWordKeepsWhatIsBehindTheCaret() throws {
+        try add("ni", "NiMH")
+        type("nihao")
+        press(Keysym.home)
+        let state = press(Keysym.tab)
+        XCTAssertEqual(state?.candidates.first?.text, "NiMH")
+        let committed = type(" ")
+        XCTAssertEqual(committed?.commitText, "NiMH")
+        XCTAssertEqual(committed?.composition?.text, "hao")
+        XCTAssertEqual(committed?.candidates.first?.text, "好")
+    }
+
+    // MARK: - Removed words (D29)
+
+    /// The default removed words reach librime as `dictionary_exclude`, so the word rime-ice
+    /// ranked behind them moves up.
+    func testDefaultRemovedWordsAreGone() {
         for (input, removed, first) in [("yuanshen", "原神", "元神"), ("haigou", "海狗", "还够")] {
-            let engine = RimeEngine()
-            let candidates = try type(input, into: engine)
+            let candidates = offered(input)
             XCTAssertFalse(candidates.contains(removed), "\(input): \(candidates)")
             XCTAssertEqual(candidates.first, first, "\(input): \(candidates)")
-            engine.clear()
         }
     }
 
-    /// D29: rime-ice's A–Z each sit alone under their code. With a removed "L" deployed as
-    /// `dictionary_exclude`, librime 1.17 emptied that group and crashed on Shift+L E D.
-    func testRemovedSingleLettersKeepLibrimeAlive() throws {
-        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init)
-        letters.forEach(RemovedWords.add)
-        defer { letters.forEach(RemovedWords.restore) }
-        RimeSpellerPatch.write(rules: [], asciiPhrases: [], removedWords: RemovedWords.load(),
-                               in: Self.userDirectory)
-        RimeRuntime.stop()
-        try? FileManager.default.removeItem(
-            at: Self.userDirectory.appendingPathComponent("build"))
-        RimeRuntime.start(sharedDataDir: Self.sharedDataDirectory,
-                          userDataDir: Self.userDirectory)
-
-        for word in ["LED", "DNA", "USB"] {
-            let engine = RimeEngine()
-            var state: EngineState?
-            for character in word {
-                state = engine.process(keysym: Int32(character.unicodeScalars.first!.value),
-                                       modifiers: 1)
-            }
-            // The last page is where every translation has been drained.
-            var pages = 0
-            while state?.page.hasNext == true, pages < 200 {
-                state = engine.process(keysym: 0xFF56, modifiers: 0)
-                pages += 1
-            }
-            XCTAssertEqual(state?.composition?.text.replacingOccurrences(of: " ", with: ""), word)
-            engine.clear()
-        }
-    }
-
-    /// D29: a word picked once climbs to the front; deleting it makes librime forget that,
-    /// and the page goes back to the dictionary's own order.
-    func testDeleteCandidateForgetsALearnedWord() throws {
-        let engine = RimeEngine()
-        let baseline = try type("shiyan", into: engine)
-        let learned = baseline[1]
-        _ = engine.selectCandidate(onPageIndex: 1)
-        // An idle key librime passes on is what commits its pending learning transaction.
-        _ = engine.process(keysym: 0xFF0D, modifiers: 0)
-
-        let afterLearning = try type("shiyan", into: engine)
-        XCTAssertEqual(afterLearning.first, learned, "precondition: picking \(learned) should promote it")
-
-        let afterDelete = try XCTUnwrap(engine.deleteCandidate(onPageIndex: 0))
-        XCTAssertEqual(afterDelete.candidates.first?.text, baseline.first)
-        engine.clear()
-    }
-
-    /// D29: ⌘⇧⌫ on a word that only the dictionary knows takes it off the page at once
-    /// and keeps it off the next composition.
     func testRemoveKeyRemovesADictionaryWord() throws {
-        var removed: [String] = []
-        let session = InputSession(engine: RimeEngine(),
-                                   settings: { UserSettings(spellerRules: [], asciiPhrases: []) },
-                                   removedWords: { removed }, removeWord: { removed.append($0) })
-        func type(_ input: String) throws -> [String] {
-            var state: EngineState?
-            for character in input {
-                state = session.handle(RimeKey(keysym: Int32(character.unicodeScalars.first!.value),
-                                               mask: 0))
-            }
-            return try XCTUnwrap(state).candidates.map(\.text)
+        let first = try XCTUnwrap(texts(type("wsmw")).first)
+        let state = session.handle(.remove).state
+        XCTAssertFalse(texts(state).contains(first))
+        XCTAssertEqual(state?.removal?.index, 0)
+        press(Keysym.escape)
+        XCTAssertFalse(offered("wsmw").contains(first))
+        XCTAssertEqual(RemovedWords.load().last, first)
+    }
+
+    /// A word picked once climbs to the front; removing it makes librime forget that, so
+    /// after a restore the list is back in the dictionary's own order.
+    func testRemovingAWordForgetsWhatWasLearned() {
+        let baseline = offered("shiyan")
+        type("shiyan2")
+        // An idle key librime passes on is what commits its pending learning transaction.
+        press(Keysym.ret)
+        XCTAssertEqual(texts(type("shiyan")).first, baseline[1], "precondition: picking promotes")
+        _ = session.handle(.remove)
+        press(Keysym.escape)
+        RemovedWords.restore(baseline[1])
+        XCTAssertEqual(offered("shiyan"), baseline)
+    }
+
+    // MARK: - Rebuilding the schema in place (D33)
+
+    /// Without rules "din" only reaches di+n abbreviations (低能 …); the rule has to work
+    /// from the next word on, in the same process.
+    func testAFuzzyRuleWorksWithoutARestart() {
+        XCTAssertFalse(offered("din").contains("定"))
+        SettingsStore.saveSpellerRules([SpellerRule(input: "din", match: "ding")])
+        RimeRuntime.redeployIfNeeded()
+        XCTAssertTrue(offered("din").contains("定"))
+
+        SettingsStore.saveSpellerRules([])
+        RimeRuntime.redeployIfNeeded()
+        XCTAssertFalse(offered("din").contains("定"))
+    }
+
+    /// Also proves that a word starting with a YAML indicator does not cost the patch.
+    func testARemovedWordLeavesSentencesAfterARebuild() {
+        XCTAssertEqual(offered("womenmingtianqushanghai").first, "我们明天去上海", "precondition")
+        RemovedWords.save(["[", "'t", "上海"])
+        RimeRuntime.redeployIfNeeded()
+        XCTAssertFalse(offered("womenmingtianqushanghai").first?.contains("上海") ?? true)
+        XCTAssertEqual(offered("yuanshen").first, "原神", "no longer removed")
+        RemovedWords.save(RemovedWords.defaults)
+        RimeRuntime.redeployIfNeeded()
+    }
+
+    /// rime-ice's A–Z each sit alone under their code. With a removed "L" deployed as
+    /// `dictionary_exclude`, librime 1.17 emptied that group and crashed on Shift+L E D.
+    func testRemovedSingleLettersKeepLibrimeAlive() {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init).forEach(RemovedWords.add)
+        RimeRuntime.redeployIfNeeded()
+        for word in ["LED", "DNA", "USB"] {
+            var state = type(word)
+            // The last page is where every translation has been drained.
+            for _ in 0..<200 where state?.page.hasNext == true { state = press(Keysym.pageDown) }
+            XCTAssertEqual(state?.composition?.text.replacingOccurrences(of: " ", with: ""), word)
+            press(Keysym.escape)
         }
-
-        let first = try XCTUnwrap(try type("wsmw").first)
-        let afterRemoval = try XCTUnwrap(session.handle(RimeKey(keysym: 0xFF08,
-                                                                mask: 1 | 1 << 26)))
-        XCTAssertEqual(removed, [first])
-        XCTAssertFalse(afterRemoval.candidates.map(\.text).contains(first))
-        _ = session.reset()
-
-        XCTAssertFalse(try type("wsmw").contains(first))
-        _ = session.reset()
+        RemovedWords.save(RemovedWords.defaults)
+        RimeRuntime.redeployIfNeeded()
     }
 }

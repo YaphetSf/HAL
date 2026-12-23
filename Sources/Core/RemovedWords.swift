@@ -1,7 +1,7 @@
 import Foundation
 
-/// The words the user took out of the candidate list (D29). InputSession hides them on every
-/// page, and the patch writer hands the multi-character ones to librime as
+/// The words the user took out of the candidate list (D29), oldest first. InputSession hides
+/// them, and the patch writer hands the multi-character ones to librime as
 /// `translator/dictionary_exclude` so they stay out of sentences too.
 ///
 /// Unlike Settings.json this file has two writers: the input method adds a word on ⌘⇧⌫
@@ -20,41 +20,15 @@ enum RemovedWords {
         "甄姬", "正太", "中二", "祖安"
     ]
 
-    static var url: URL {
-        SettingsStore.directory.appendingPathComponent("RemovedWords.json")
-    }
-
-    /// Read on every keystroke, so a load costs one stat unless the file changed.
-    private struct CacheEntry {
-        let url: URL
-        let modified: Date
-        let size: Int
-        let words: [String]
-    }
-
-    /// Main-thread only, the same contract as `SettingsStore`'s cache.
-    nonisolated(unsafe) private static var cache: CacheEntry?
+    /// Main-thread only, the same contract as `SettingsStore`.
+    nonisolated(unsafe) private static let file = SharedFile("RemovedWords.json", fallback: defaults)
 
     static func load() -> [String] {
-        let url = url
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let modified = attributes[.modificationDate] as? Date,
-              let size = attributes[.size] as? Int else {
-            cache = nil
-            return defaults
-        }
-        if let cache, cache.url == url, cache.modified == modified, cache.size == size {
-            return cache.words
-        }
-        let words: [String]
-        do {
-            words = try JSONDecoder().decode([String].self, from: Data(contentsOf: url))
-        } catch {
-            SettingsStore.log.error("RemovedWords.json is unreadable, using defaults: \(error.localizedDescription, privacy: .public)")
-            words = defaults
-        }
-        cache = CacheEntry(url: url, modified: modified, size: size, words: words)
-        return words
+        file.load()
+    }
+
+    static func save(_ words: [String]) {
+        file.save(words)
     }
 
     static func add(_ word: String) {
@@ -64,18 +38,8 @@ enum RemovedWords {
     }
 
     static func restore(_ word: String) {
-        save(load().filter { $0 != word })
-    }
-
-    private static func save(_ words: [String]) {
-        do {
-            let data = try JSONEncoder().encode(words)
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
-            cache = nil
-        } catch {
-            SettingsStore.log.error("could not save RemovedWords.json: \(error.localizedDescription, privacy: .public)")
-        }
+        let words = load()
+        guard words.contains(word) else { return }
+        save(words.filter { $0 != word })
     }
 }

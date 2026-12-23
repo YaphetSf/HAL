@@ -50,10 +50,6 @@ enum KeyMapping {
         let destination: UInt64
     }
 
-    /// The control center posts this after saving `functionKeys`. HAL_input never sees a
-    /// keystroke for a remapped key, so it cannot wait for its next Settings.json read.
-    static let changedNotification = Notification.Name("com.hal.inputmethod.keyMappingChanged")
-
     /// Keyboard Caps Lock → keyboard F18 (D11). F18 is a key no Apple keyboard has, so it
     /// arrives as an ordinary key-down that the input controller reads like any other.
     static let capsLock = Entry(source: 0x7_0000_0039, destination: 0x7_0000_006D)

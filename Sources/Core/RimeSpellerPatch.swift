@@ -1,10 +1,10 @@
 import Foundation
 
 /// Writes HAL's marked patch block into `rime_ice.custom.yaml`: the user's fuzzy rules (D21)
-/// as `speller/algebra/+`, ASCII pass phrases, page size, and the removed words (D29). Rules
-/// are stored in user direction (input → match) and inverted here into rime's
-/// `derive/^match$/input/`. Everything outside the markers is the user's to edit (D12) and is
-/// preserved verbatim.
+/// as `speller/algebra/+`, ASCII pass phrases (D23), the removed words (D29), and the two menu
+/// settings HAL's own candidate list rests on (D32). Rules are stored in user direction
+/// (input → match) and inverted here into rime's `derive/^match$/input/`. Everything outside
+/// the markers is the user's to edit (D12) and is preserved verbatim.
 enum RimeSpellerPatch {
     private static let beginMarker = "# HAL speller rules begin"
     private static let endMarker = "# HAL speller rules end"
@@ -16,65 +16,78 @@ enum RimeSpellerPatch {
         userDirectory.appendingPathComponent("rime_ice.custom.yaml")
     }
 
-    static func write(rules: [SpellerRule], asciiPhrases: [String],
-                      pageSize: Int = UserSettings.defaultCandidatePageSize,
-                      removedWords: [String],
-                      in userDirectory: URL) {
+    /// Returns whether the file changed, which is what makes a redeploy worth its time (D33).
+    @discardableResult
+    static func write(settings: UserSettings, removedWords: [String],
+                      in userDirectory: URL) -> Bool {
         let url = schemaPatchURL(in: userDirectory)
         let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        var withoutBlocks = existing
+        var foreign = existing
         for (begin, end) in [(beginMarker, endMarker)] + legacyMarkers {
             let pattern = "(?s)\\n?\\Q\(begin)\\E.*?\\Q\(end)\\E\\n?"
-            withoutBlocks = withoutBlocks.replacingOccurrences(of: pattern, with: "",
-                                                               options: .regularExpression)
+            foreign = foreign.replacingOccurrences(of: pattern, with: "",
+                                                   options: .regularExpression)
         }
-        let active = rules.filter { $0.isEnabled && SpellerRule.isValid(input: $0.input,
-                                                                        match: $0.match) }
-        let entries: [String] = {
-            var lines: [String] = []
-            if !active.isEmpty {
-                lines.append("  \"speller/algebra/+\":")
-                lines += active.map { rule in "    - derive/\(rule.anchoredMatch)/\(rule.input)/" }
-            }
-            if let pattern = recognizerPattern(forAsciiPhrases: asciiPhrases) {
-                // Yaml double-quoted scalars would eat a lone backslash; double them.
-                let yamlPattern = pattern.replacingOccurrences(of: "\\", with: "\\\\")
-                lines.append("  \"recognizer/patterns/hal_ascii_pass\": \"\(yamlPattern)\"")
-            }
-            // rime's default is 5; only write a page_size when the user chose otherwise,
-            // so resetting to the default strips the block back out (D21).
-            if pageSize != UserSettings.defaultCandidatePageSize {
-                lines.append("  \"menu/page_size\": \(pageSize)")
-            }
-            // A one-character word can be the only entry under its code (rime-ice's A–Z, 给),
-            // and librime 1.17 crashes once dictionary_exclude empties that group (D29).
-            let excluded = removedWords.filter { $0.count > 1 }
-            if !excluded.isEmpty {
-                lines.append("  \"translator/dictionary_exclude\":")
-                lines += excluded.map { "    - \($0)" }
-            }
-            return lines
-        }()
-        let foreign = withoutBlocks.trimmingCharacters(in: .whitespacesAndNewlines)
-        let content: String
-        if entries.isEmpty {
-            content = withoutBlocks
-        } else {
-            let patch = """
-            \(beginMarker)
-            patch:
-            \(entries.joined(separator: "\n"))
-            \(endMarker)
-            """
-            content = foreign.isEmpty ? patch : foreign + "\n\n" + patch
+        foreign = foreign.trimmingCharacters(in: .whitespacesAndNewlines)
+        let block = ([beginMarker, "patch:"] + entries(settings: settings, removedWords: removedWords)
+                     + [endMarker]).joined(separator: "\n")
+        let content = foreign.isEmpty ? block : foreign + "\n\n" + block
+        guard content != existing else { return false }
+
+        let previous = modificationDate(of: url)
+        do {
+            try FileManager.default.createDirectory(at: userDirectory, withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            SettingsStore.log.error("could not write rime_ice.custom.yaml: \(error.localizedDescription, privacy: .public)")
+            return false
         }
-        if !entries.isEmpty || !foreign.isEmpty {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                      withIntermediateDirectories: true)
-            try? content.write(to: url, atomically: true, encoding: .utf8)
-        } else {
-            try? FileManager.default.removeItem(at: url)
+        // librime compares modification times in whole seconds and would miss the second of
+        // two changes made within one.
+        if let previous, let written = modificationDate(of: url),
+           Int(written.timeIntervalSince1970) <= Int(previous.timeIntervalSince1970) {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: previous.addingTimeInterval(1)], ofItemAtPath: url.path)
         }
+        return true
+    }
+
+    private static func entries(settings: UserSettings, removedWords: [String]) -> [String] {
+        // The list, its pages and the digits belong to HAL (D32). With one candidate on
+        // librime's page and its select keys moved up by one, no digit ever picks there, and
+        // the recognizer in front of it still takes the digits of R12 or v1.
+        var lines = ["  \"menu/page_size\": 1",
+                     "  \"menu/alternative_select_keys\": \"\\t1234567890\""]
+        let active = settings.spellerRules.filter {
+            $0.isEnabled && SpellerRule.isValid(input: $0.input, match: $0.match)
+        }
+        if !active.isEmpty {
+            lines.append("  \"speller/algebra/+\":")
+            lines += active.map { "    - \(quoted("derive/\($0.anchoredMatch)/\($0.input)/"))" }
+        }
+        if let pattern = recognizerPattern(forAsciiPhrases: settings.asciiPhrases) {
+            lines.append("  \"recognizer/patterns/hal_ascii_pass\": \(quoted(pattern))")
+        }
+        // A one-character word can be the only entry under its code (rime-ice's A–Z, 给),
+        // and librime 1.17 crashes once dictionary_exclude empties that group (D29).
+        let excluded = removedWords.filter { $0.count > 1 }
+        if !excluded.isEmpty {
+            lines.append("  \"translator/dictionary_exclude\":")
+            lines += excluded.map { "    - \(quoted($0))" }
+        }
+        return lines
+    }
+
+    /// A candidate can start with `[`, `'` or `@`, and one unparsable line would cost the
+    /// whole patch.
+    private static func quoted(_ text: String) -> String {
+        let escaped = text.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private static func modificationDate(of url: URL) -> Date? {
+        try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
     }
 
     /// A phrase passes through the punctuation layer only while the recognizer sees the

@@ -11,7 +11,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
-    MARKETING_VERSION: "0.1.4"
+    MARKETING_VERSION: "0.1.5"
+    # The scripts pass the number of commits, so that builds can be told apart.
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
@@ -66,11 +67,16 @@ targets:
     platform: macOS
     sources:
       - path: Sources/Core
+      # The control center previews the real skins rather than mocks of them (D5, D26).
       - path: Sources/Panel/CandidateView.swift
-      # The control center previews the real skin rather than a mock of it (D26).
+      - path: Sources/Panel/PanelAccent.swift
       - path: Sources/Panel/SwitchAnimationEffect.swift
       - path: Sources/Panel/SwitchAnimationServeEffect.swift
       - path: Sources/Panel/SwitchAnimationScene.swift
+      # Tests an endpoint with the engine that will use it (D28).
+      - path: Sources/AIEdit/AIEditEngine.swift
+      - path: Sources/AIEdit/AIEditSnapshot.swift
+      - path: Sources/AIEdit/AIEditDiff.swift
       - path: Resources/Brand
       - path: Sources/SettingsApp
         excludes:
@@ -93,6 +99,8 @@ targets:
       # The settings app is the only Settings.json writer; tests exercise the store
       # through the same writer the app uses.
       - path: Sources/SettingsApp/SettingsWriter.swift
+      - path: Sources/SettingsApp/ColorSchemes.swift
+      - path: Sources/SettingsApp/WordLists.swift
       - path: Tests/CoreTests
     settings:
       base:

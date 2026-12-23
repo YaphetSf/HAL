@@ -1,5 +1,5 @@
-/// One page of what the engine currently thinks. Produced by an `InputEngine`, consumed by
-/// the renderer; nothing else crosses that boundary (PLAN.md §2.1).
+/// One page of what the user should see. Produced by `InputSession`, consumed by the
+/// renderer; nothing else crosses that boundary (PLAN.md §2.1).
 struct EngineState: Equatable {
     struct Page: Hashable {
         var index: Int
@@ -11,22 +11,21 @@ struct EngineState: Equatable {
 
     /// nil when nothing is being composed.
     var composition: Composition?
-    var candidates: [Candidate]
-    var highlightedIndex: Int
-    var page: Page
+    var candidates: [Candidate] = []
+    var highlightedIndex = 0
+    var page = Page.none
     /// Non-nil when this key produced text the client must insert.
     var commitText: String?
     /// Non-nil on the page a ⌘⇧⌫ produced (D29), so the renderer can animate the word out.
-    var removal: CandidateRemoval? = nil
+    var removal: CandidateRemoval?
 
-    static let idle = EngineState(composition: nil, candidates: [], highlightedIndex: 0,
-                                  page: .none, commitText: nil)
+    static let idle = EngineState()
 }
 
 struct Composition: Equatable {
     /// The text shown to the user while composing, e.g. "ni hao".
     var text: String
-    /// Cursor position as an offset in `text`'s characters.
+    /// Cursor position as a UTF-16 offset in `text`.
     var cursor: Int
 }
 

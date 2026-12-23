@@ -1,132 +1,70 @@
 import SwiftUI
 
-/// D30: every key HAL remaps, drawn as keys. A top-row key flips between its system
-/// function and its plain F-key and applies at once; Caps Lock's mode switch is fixed and
-/// listed beside it so the whole mapping lives on one page.
+/// Every key HAL remaps (D30), drawn as keys. A top-row key switches between its system
+/// function and its plain F-key at a click.
 struct KeysSettingsView: View {
     let scheme: CandidateColorScheme
 
     @State private var functionKeys = SettingsStore.load().functionKeys
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                topRow
-                capsLockRow
-            }
-            .padding(28)
-            .frame(maxWidth: 640, alignment: .leading)
-        }
-        .scrollIndicators(.never)
-        .onChange(of: functionKeys) { _, keys in
-            SettingsStore.saveFunctionKeys(keys)
-        }
-    }
-
-    private var topRow: some View {
-        HStack(spacing: 5) {
-            ForEach(TopRowKey.allCases) { key in
-                TopRowKeycap(key: key, isFunctionKey: functionKeys.contains(key), scheme: scheme) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                        if functionKeys.contains(key) {
-                            functionKeys.remove(key)
-                        } else {
-                            functionKeys.insert(key)
-                        }
+        Page {
+            HStack(spacing: 5) {
+                ForEach(TopRowKey.allCases) { key in
+                    TopRowKeycap(key: key, isFunctionKey: functionKeys.contains(key), scheme: scheme) {
+                        functionKeys.formSymmetricDifference([key])
                     }
                 }
             }
+            Setting(name: "Chinese or English") { Keycap(legend: "Caps Lock") }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity)
-        .glassCard()
-    }
-
-    private var capsLockRow: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "capslock")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.white.opacity(0.85))
-                .frame(width: 64, height: 42)
-                .background(KeycapFace())
-            Image(systemName: "arrow.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
-            Text("中 / EN")
-                .font(.system(.body, design: .rounded).weight(.semibold))
-                .foregroundStyle(.white)
-            Spacer(minLength: 0)
-            Image(systemName: "lock.fill")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .accessibilityLabel("Fixed")
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
+        .animation(.snappy(duration: 0.2), value: functionKeys)
+        .onChange(of: functionKeys) { SettingsStore.saveFunctionKeys(functionKeys) }
     }
 }
 
-/// One top-row key with both legends, the active one large: the system glyph while the key
-/// keeps its function, the F-key name on accent glass once it sends a plain F-key.
+/// One top-row key with both legends, the one in force large.
 private struct TopRowKeycap: View {
     let key: TopRowKey
     let isFunctionKey: Bool
     let scheme: CandidateColorScheme
     let toggle: () -> Void
 
-    private static let corner: CGFloat = 8
+    @State private var isHovered = false
 
     var body: some View {
         Button(action: toggle) {
-            VStack(spacing: 3) {
+            VStack(spacing: 4) {
                 if isFunctionKey {
                     Text(key.name)
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                     Image(systemName: key.symbol)
                         .font(.system(size: 8, weight: .medium))
-                        .opacity(0.5)
+                        .opacity(0.6)
                 } else {
                     Image(systemName: key.symbol)
                         .font(.system(size: 13, weight: .medium))
                     Text(key.name)
                         .font(.system(size: 8, weight: .medium, design: .rounded))
-                        .opacity(0.5)
+                        .opacity(0.6)
                 }
             }
-            .foregroundStyle(.white.opacity(isFunctionKey ? 1 : 0.82))
-            .frame(maxWidth: .infinity, minHeight: 46)
+            .foregroundStyle(isFunctionKey ? scheme.onAccent : .white.opacity(isHovered ? 1 : 0.82))
+            .frame(maxWidth: .infinity, minHeight: 48)
             .background {
-                KeycapFace(corner: Self.corner)
-                    .overlay {
-                        if isFunctionKey {
-                            Color.clear
-                                .accentGlass(scheme, corner: Self.corner, glowing: true)
-                                .transition(.opacity)
-                        }
-                    }
+                if isFunctionKey {
+                    AccentHighlight(scheme: scheme, corner: 8)
+                } else {
+                    KeycapFace(corner: 8)
+                }
             }
-            .contentShape(RoundedRectangle(cornerRadius: Self.corner))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .hoverLift(glow: scheme.glow.color)
+        .onHover { isHovered = $0 }
         .help(key.systemFunction)
         .accessibilityLabel(key.systemFunction)
         .accessibilityValue(isFunctionKey ? key.name : "")
-    }
-}
-
-/// The face of a physical key: a top-lit gradient under a hairline rim, as `Keycap` draws.
-private struct KeycapFace: View {
-    var corner: CGFloat = 7
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: corner)
-        shape
-            .fill(LinearGradient(colors: [.white.opacity(0.17), .white.opacity(0.06)],
-                                 startPoint: .top, endPoint: .bottom))
-            .overlay(shape.strokeBorder(.white.opacity(0.2), lineWidth: 1))
-            .shadow(color: .black.opacity(0.3), radius: 1, y: 1)
     }
 }
 

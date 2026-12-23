@@ -1,183 +1,227 @@
 import XCTest
 
-/// The AI Editing phase machine against a scripted engine — the interaction that used to
-/// be split between the input controller and the panel singleton, now testable in one place.
+/// The panel's steps and keys against a scripted engine (D27).
 @MainActor
 final class AIEditControllerTests: XCTestCase {
-    private var engine = StubAIEditEngine()
+    private var engine = ScriptedEngine()
     private var settings = AIEditSettings()
-    private var states: [AIEditController.State] = []
 
-    private func makeController() -> AIEditController {
-        engine = StubAIEditEngine()
-        states = []
-        let controller = AIEditController(settingsProvider: { [self] in settings },
-                                          engineProvider: { [self] _ in engine })
-        controller.onChange = { [weak self] state in self?.states.append(state) }
+    override func setUp() async throws {
+        engine = ScriptedEngine()
+        settings = AIEditSettings()
+    }
+
+    private func makeController(open: Bool = true) -> AIEditController {
+        let controller = AIEditController(settings: { [self] in settings }, engine: { [self] _ in engine })
+        if open { controller.begin(Self.snapshot, anchor: Self.anchor) }
         return controller
     }
 
-    func testBeginOpensTheChoiceStep() {
+    // MARK: - Running
+
+    func testOpeningWarmsTheEngineUpAndWaitsForAChoice() {
         let controller = makeController()
-
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-
-        XCTAssertEqual(controller.phase, .choosing)
-        XCTAssertEqual(controller.state.original, "Hello wrold")
-        XCTAssertEqual(controller.state.caret, Self.caret)
+        XCTAssertEqual(controller.state.phase, .choosing)
+        XCTAssertEqual(controller.state.anchor, Self.anchor)
+        XCTAssertTrue(controller.state.canRun)
+        XCTAssertEqual(engine.preparations, 1)
+        XCTAssertTrue(engine.requests.isEmpty)
     }
 
-    func testSelectRunsTheEngineAndDeliversAResult() async {
+    func testTheReplyShowsWhileItIsWrittenAndThenAsAResult() async {
         let controller = makeController()
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-        engine.reply = .success("Hello world")
+        XCTAssertEqual(controller.handle(Self.one, isRepeat: false), .swallow)
+        XCTAssertEqual(engine.requests, [AIEditRequest(.correct, text: "Hello wrold", settings: settings)])
 
+        engine.write("Hello")
+        await controller.reaches { $0.reply == "Hello" }
+        XCTAssertEqual(controller.state.phase, .generating)
+        XCTAssertNil(controller.state.diff)
+
+        engine.write("Hello world")
+        engine.finish()
+        await controller.reaches { $0.phase == .result }
+        XCTAssertEqual(controller.state.reply, "Hello world")
+        XCTAssertEqual(controller.state.diff, AIEditDiff(from: "Hello wrold", to: "Hello world"))
+    }
+
+    func testFailuresSayWhatHappenedAndCanBeRetried() async {
+        let controller = makeController()
         controller.select(.correct)
-        XCTAssertEqual(controller.phase, .generating)
-        await controller.settle()
+        engine.finish(throwing: AIEditError.cutShort)
+        await controller.reaches { $0.phase == .failure }
+        XCTAssertEqual(controller.state.message, "The model stopped before the end")
 
-        XCTAssertEqual(controller.phase, .result)
-        XCTAssertEqual(engine.lastInstructions,
-                       AIEditAction.correct.instructions(using: AIEditSettings()))
-        XCTAssertEqual(engine.lastText, "Hello wrold")
-        let replacement = controller.replacement()
-        XCTAssertEqual(replacement?.text, "Hello world")
-        XCTAssertEqual(replacement?.action, .correct)
-        XCTAssertEqual(replacement?.snapshot, Self.snapshot)
-        XCTAssertTrue(states.contains { $0.phase == .generating })
+        XCTAssertEqual(controller.handle(Self.two, isRepeat: false), .swallow)
+        XCTAssertEqual(controller.state.phase, .generating)
+        XCTAssertEqual(controller.state.action, .rephrase)
     }
 
-    func testRephraseUsesTheUserOwnedPrompt() async {
+    func testAReplyOfNothingButThinkingIsNotAResult() async {
         let controller = makeController()
-        settings.rephrasePrompt = "CUSTOM PROMPT"
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-
-        controller.select(.rephrase)
-        await controller.settle()
-
-        XCTAssertEqual(engine.lastInstructions, "CUSTOM PROMPT")
-    }
-
-    func testCorrectKeepsItsBuiltInInstructions() async {
-        let controller = makeController()
-        settings.rephrasePrompt = "CUSTOM PROMPT"
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-
         controller.select(.correct)
-        await controller.settle()
-
-        XCTAssertEqual(engine.lastInstructions,
-                       AIEditAction.correct.instructions(using: settings))
-        XCTAssertNotEqual(engine.lastInstructions, "CUSTOM PROMPT")
+        engine.write("<think>The user wants")
+        engine.write("<think>The user wants a proofread.</think>\n")
+        engine.finish()
+        await controller.reaches { $0.phase == .failure }
+        XCTAssertEqual(controller.state.message, AIEditError.onlyThinking.localizedDescription)
     }
 
-    func testEngineFailureBecomesAFailureState() async {
+    func testSilenceEndsARunButSlowWritingDoesNot() async {
+        settings.timeout = 0.2
         let controller = makeController()
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-        engine.reply = .failure(AIEditError.emptyResponse)
-
         controller.select(.correct)
-        await controller.settle()
-
-        XCTAssertEqual(controller.phase, .failure)
-        XCTAssertEqual(controller.state.failureMessage,
-                       "AI Editing failed: \(AIEditError.emptyResponse.localizedDescription)")
-        XCTAssertNil(controller.replacement())
+        for text in ["H", "He", "Hel", "Hell"] {
+            try? await Task.sleep(for: .milliseconds(80))
+            engine.write(text)
+            await controller.reaches { $0.reply == text }
+        }
+        XCTAssertEqual(controller.state.phase, .generating, "0.32 s in all, but never 0.2 s of silence")
+        await controller.reaches { $0.phase == .failure }
+        XCTAssertEqual(controller.state.message, "No answer in 0 s")
+        await fulfillment(of: [engine.cancelled], timeout: 2)
     }
 
-    func testDismissDuringGenerationCancelsAndNeverShowsAResult() async {
-        let controller = makeController()
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-        engine.holdsUntilCancelled = true
+    // MARK: - Keys
 
+    func testReturnAppliesOnlyAFinishedResult() async {
+        let controller = makeController()
         controller.select(.correct)
-        XCTAssertEqual(controller.phase, .generating)
+        XCTAssertEqual(controller.handle(Self.enter, isRepeat: false), .swallow,
+                       "in the document it would replace the selection with a line break")
+        XCTAssertEqual(controller.state.phase, .generating)
 
-        controller.dismiss()
-        XCTAssertEqual(controller.phase, .hidden)
-        await controller.drain()
-        XCTAssertEqual(controller.phase, .hidden, "a cancelled run must not surface anything")
-        XCTAssertNil(controller.replacement())
+        engine.write("Hello world")
+        engine.finish()
+        await controller.reaches { $0.phase == .result }
+        XCTAssertEqual(controller.handle(Self.enter, isRepeat: false),
+                       .apply(AIEditReplacement(snapshot: Self.snapshot, action: .correct, text: "Hello world",
+                                                diff: AIEditDiff(from: "Hello wrold", to: "Hello world"))))
     }
 
-    func testANewSelectionCancelsTheRunInFlight() async {
+    func testReturnJustClosesAnUnchangedResultOrAFailure() async {
         let controller = makeController()
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-        engine.holdsUntilCancelled = true
         controller.select(.correct)
+        engine.write("Hello wrold")
+        engine.finish()
+        await controller.reaches { $0.phase == .result }
+        XCTAssertEqual(controller.handle(Self.enter, isRepeat: false), .swallow)
+        XCTAssertEqual(controller.state.phase, .hidden)
 
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-        await controller.drain()
-
-        XCTAssertEqual(controller.phase, .choosing, "the new selection must win the panel")
-        XCTAssertTrue(engine.cancelled)
+        controller.fail(.nothingSelected, anchor: Self.anchor)
+        XCTAssertFalse(controller.state.canRun)
+        XCTAssertEqual(controller.handle(Self.enter, isRepeat: false), .swallow)
+        XCTAssertEqual(controller.state.phase, .hidden)
     }
 
-    func testReplacementIsNilOutsideTheResultPhase() {
+    func testTheOtherActionReplacesTheRunInFlight() async {
         let controller = makeController()
-
-        XCTAssertNil(controller.replacement())
-        controller.begin(snapshot: Self.snapshot, caret: Self.caret)
-        XCTAssertNil(controller.replacement())
+        controller.select(.correct)
+        XCTAssertEqual(controller.handle(Self.two, isRepeat: false), .swallow)
+        await fulfillment(of: [engine.cancelled], timeout: 2)
+        XCTAssertEqual(controller.state.phase, .generating)
+        XCTAssertEqual(controller.state.action, .rephrase)
+        XCTAssertEqual(engine.requests.count, 2)
     }
 
-    func testFailPreflightShowsFailureWithoutASnapshot() {
+    func testAHeldKeyStaysThePanelsEvenAfterItCloses() {
         let controller = makeController()
+        XCTAssertEqual(controller.handle(Self.one, isRepeat: false), .swallow)
+        XCTAssertEqual(controller.handle(Self.one, isRepeat: true), .swallow)
+        XCTAssertEqual(engine.requests.count, 1)
 
-        controller.fail("Select 1–1500 editable characters first.", caret: Self.caret)
+        XCTAssertEqual(controller.handle(Self.escape, isRepeat: false), .swallow)
+        XCTAssertEqual(controller.state.phase, .hidden)
+        XCTAssertEqual(controller.handle(Self.escape, isRepeat: true), .swallow)
+        XCTAssertEqual(controller.handle(Self.escape, isRepeat: false), .pass, "a new press is the host's")
+        XCTAssertEqual(controller.handle(Self.escape, isRepeat: true), .pass)
+    }
 
-        XCTAssertEqual(controller.phase, .failure)
-        XCTAssertNil(controller.replacement())
+    func testTypingAndShortcutsCloseThePanelAndGoToTheHost() async {
+        let others = [Self.key(0x00, "a"), Self.key(0x12, "!", .shift), Self.key(0x12, "1", .command),
+                      Self.key(0x24, "\r", .command), Self.key(0x7B, nil), Self.key(0x35, nil, .control)]
+        for key in others {
+            let controller = makeController()
+            controller.select(.correct)
+            XCTAssertEqual(controller.handle(key, isRepeat: false), .pass)
+            XCTAssertEqual(controller.state, AIEditController.State())
+            await fulfillment(of: [engine.cancelled], timeout: 2)
+            engine = ScriptedEngine()
+        }
+    }
+
+    func testOptionIsIgnoredBecauseItOpenedThePanel() {
+        let controller = makeController()
+        XCTAssertEqual(controller.handle(Self.key(0x12, "\u{a1}", .option), isRepeat: false), .swallow)
+        XCTAssertEqual(controller.state.phase, .generating)
+    }
+
+    func testAClosedPanelTakesNoKeys() {
+        let controller = makeController(open: false)
+        for key in [Self.one, Self.two, Self.enter, Self.escape] {
+            XCTAssertEqual(controller.handle(key, isRepeat: false), .pass)
+        }
+        XCTAssertFalse(controller.select(.correct))
+    }
+
+    func testANewSelectionStartsOver() async {
+        let controller = makeController()
+        controller.select(.correct)
+        controller.begin(Self.snapshot, anchor: Self.anchor)
+        await fulfillment(of: [engine.cancelled], timeout: 2)
+        XCTAssertEqual(controller.state.phase, .choosing)
     }
 
     // MARK: - Fixtures
 
-    private static let snapshot = AIEditSnapshot(text: "Hello wrold",
-                                                 range: NSRange(location: 0, length: 11),
+    private static let snapshot = AIEditSnapshot(text: "Hello wrold", range: NSRange(location: 3, length: 11),
+                                                 selection: NSRange(location: 3, length: 12),
                                                  clientID: "com.example.editor")
-    private static let caret = CGRect(x: 10, y: 20, width: 1, height: 17)
+    private static let anchor = CGRect(x: 10, y: 20, width: 80, height: 17)
+    private static let one = key(0x12, "1"), two = key(0x13, "2"), enter = key(0x24, "\r"), escape = key(0x35, "\u{1b}")
+
+    private static func key(_ code: UInt16, _ characters: String?, _ modifiers: KeyEvent.Modifiers = []) -> KeyEvent {
+        KeyEvent(keyCode: code, characters: characters, modifiers: modifiers)
+    }
 }
 
-/// Scripted stand-in for the edit engines. No mocking framework, by D2. The mutable
-/// scripting fields are `nonisolated(unsafe)` because the whole interaction — test,
-/// controller, and generation task — runs on the main actor.
-private final class StubAIEditEngine: AIEditEngine {
-    nonisolated(unsafe) var reply: Result<String, Error> = .success("replacement")
-    /// When set, `edit` parks until the task is cancelled — the dismiss-during-generation case.
-    nonisolated(unsafe) var holdsUntilCancelled = false
-    nonisolated(unsafe) private(set) var lastInstructions: String?
-    nonisolated(unsafe) private(set) var lastText: String?
-    nonisolated(unsafe) private(set) var cancelled = false
+/// Writes what the test tells it to. Used from the main actor only.
+private final class ScriptedEngine: AIEditEngine {
+    nonisolated(unsafe) private(set) var preparations = 0
+    nonisolated(unsafe) private(set) var requests: [AIEditRequest] = []
+    nonisolated(unsafe) private var continuation: AsyncThrowingStream<String, Error>.Continuation?
+    let cancelled = {
+        let expectation = XCTestExpectation(description: "the run is cancelled")
+        expectation.assertForOverFulfill = false
+        return expectation
+    }()
 
-    func edit(instructions: String, text: String) async throws -> String {
-        lastInstructions = instructions
-        lastText = text
-        if holdsUntilCancelled {
-            do {
-                try await Task.sleep(for: .seconds(10))
-            } catch {
-                cancelled = true
-                throw error
+    func prepare() { preparations += 1 }
+
+    func edit(_ request: AIEditRequest) -> AsyncThrowingStream<String, Error> {
+        requests.append(request)
+        return AsyncThrowingStream { continuation in
+            self.continuation = continuation
+            continuation.onTermination = { [cancelled] reason in
+                if case .cancelled = reason { cancelled.fulfill() }
             }
         }
-        return try reply.get()
     }
+
+    func write(_ text: String) { continuation?.yield(text) }
+    func finish(throwing error: Error? = nil) { continuation?.finish(throwing: error) }
 }
 
 @MainActor
 private extension AIEditController {
-    /// Lets the generation task run to completion: the task is @MainActor too, so yielding
-    /// from the test hands it the main actor until it finishes.
-    func settle() async {
-        for _ in 0..<100 {
-            await Task.yield()
-            if phase != .generating { return }
-        }
-        XCTFail("generation never settled")
-    }
-
-    /// Yields long enough for a cancelled generation task to observe the cancellation.
-    func drain() async {
-        for _ in 0..<10 { await Task.yield() }
+    /// Waits for the state the run in flight should lead to.
+    func reaches(_ isReached: @escaping (State) -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        guard !isReached(state) else { return }
+        let reached = XCTestExpectation(description: "state")
+        reached.assertForOverFulfill = false
+        onChange = { if isReached($0) { reached.fulfill() } }
+        let result = await XCTWaiter().fulfillment(of: [reached], timeout: 2)
+        XCTAssertEqual(result, .completed, "still at \(state)", file: file, line: line)
+        onChange = nil
     }
 }

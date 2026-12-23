@@ -1,9 +1,38 @@
 import AppKit
 import SwiftUI
 
+/// The semantic result of a mode switch. Deliberately knows nothing about the skins (D24),
+/// so a future visual direction does not leak back into InputController.
+enum SwitchAnimationMode: Equatable, Sendable {
+    case chinese
+    case english
+    case englishAssist
+
+    var label: String {
+        switch self {
+        case .chinese: "中"
+        case .english: "EN"
+        case .englishAssist: "EN+"
+        }
+    }
+
+    var ballSymbol: String {
+        self == .chinese ? "tennisball.fill" : "tennisball"
+    }
+}
+
+/// The small, stable payload that crosses from panel infrastructure into a skin. `id` makes
+/// repeated switches to the same mode replay the one-shot animation.
+struct SwitchAnimationPresentation: Equatable, Sendable {
+    let id: UInt
+    let mode: SwitchAnimationMode
+    let scheme: CandidateColorScheme
+    /// The previous one is still on screen, so this is a change and not an entrance.
+    var isReplay = false
+}
+
 /// Which skin plays on a mode switch (D26). The stamp is the default and the one that
-/// carries the user's artwork; the serve is the original tennis animation, kept behind a
-/// toggle for the people who liked it.
+/// carries the user's artwork; the serve is the original tennis animation.
 enum SwitchAnimationStyle: Equatable, Sendable {
     case stamp
     case serve
@@ -13,8 +42,8 @@ enum SwitchAnimationStyle: Equatable, Sendable {
     }
 }
 
-/// The single seam the panel talks to. Canvas size and caret anchoring belong to whichever
-/// skin is playing, so both stay inside their own file (D24).
+/// The single seam the panel talks to. Canvas size, lifetime and caret anchoring belong to
+/// whichever skin is playing, so they stay inside its own file (D24).
 struct SwitchAnimationScene: View {
     let presentation: SwitchAnimationPresentation
     let artwork: NSImage?
@@ -22,20 +51,31 @@ struct SwitchAnimationScene: View {
     let style: SwitchAnimationStyle
 
     var body: some View {
-        switch style {
-        case .stamp:
-            SwitchAnimationEffect(presentation: presentation, artwork: artwork)
-        case .serve:
-            SwitchAnimationServeEffect(presentation: presentation,
-                                    horizontalDirection: placement.horizontalDirection,
-                                    verticalDirection: placement.verticalDirection)
+        Group {
+            switch style {
+            case .stamp:
+                SwitchAnimationEffect(presentation: presentation, artwork: artwork)
+            case .serve:
+                SwitchAnimationServeEffect(presentation: presentation,
+                                           horizontalDirection: placement.horizontalDirection,
+                                           verticalDirection: placement.verticalDirection)
+            }
         }
+        // Both skins are drawn as dark glass with white lettering.
+        .environment(\.colorScheme, .dark)
     }
 
     static func canvasSize(for style: SwitchAnimationStyle) -> CGSize {
         switch style {
-        case .stamp: return SwitchAnimationEffect.canvasSize
-        case .serve: return SwitchAnimationServeEffect.canvasSize
+        case .stamp: SwitchAnimationEffect.canvasSize
+        case .serve: SwitchAnimationServeEffect.canvasSize
+        }
+    }
+
+    static func visibilityDuration(for style: SwitchAnimationStyle) -> TimeInterval {
+        switch style {
+        case .stamp: SwitchAnimationEffect.visibilityDuration
+        case .serve: SwitchAnimationServeEffect.visibilityDuration
         }
     }
 
@@ -43,12 +83,10 @@ struct SwitchAnimationScene: View {
                           style: SwitchAnimationStyle) -> SwitchAnimationPlacement {
         switch style {
         case .stamp:
-            return SwitchAnimationPlacement(origin: SwitchAnimationEffect.origin(for: caret,
-                                                                          in: visibleFrame),
-                                         horizontalDirection: .right,
-                                         verticalDirection: .below)
+            SwitchAnimationPlacement(origin: SwitchAnimationEffect.origin(for: caret, in: visibleFrame),
+                                     horizontalDirection: .right, verticalDirection: .below)
         case .serve:
-            return SwitchAnimationServeEffect.placement(for: caret, in: visibleFrame)
+            SwitchAnimationServeEffect.placement(for: caret, in: visibleFrame)
         }
     }
 }

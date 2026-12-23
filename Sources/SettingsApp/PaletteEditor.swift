@@ -95,54 +95,43 @@ extension RGB {
 }
 
 /// The palette itself: pick one of the scheme's three colors on the left, shape it on the
-/// right. `onCommit` fires once per gesture, not once per pixel, so a drag re-tints the app
+/// right. `commit` comes once per gesture, not once per pixel, so a drag re-tints the app
 /// live but only touches Settings.json when the mouse comes up.
 struct PaletteEditor: View {
     @Binding var colors: CandidateColorScheme.CustomColors
-    let onCommit: () -> Void
+    let commit: () -> Void
+    let remove: () -> Void
 
     @State private var channel: PaletteChannel = .accentStart
     @State private var hsb: HSB
 
-    init(colors: Binding<CandidateColorScheme.CustomColors>, onCommit: @escaping () -> Void) {
+    init(colors: Binding<CandidateColorScheme.CustomColors>, commit: @escaping () -> Void, remove: @escaping () -> Void) {
         _colors = colors
-        self.onCommit = onCommit
+        self.commit = commit
+        self.remove = remove
         _hsb = State(initialValue: HSB(colors.wrappedValue.accentStart))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("EDIT COLORS")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            HStack(alignment: .top, spacing: 14) {
-                VStack(spacing: 8) {
-                    ForEach(PaletteChannel.allCases) { swatch($0) }
-                    hex
-                    Spacer(minLength: 0)
-                }
-                .frame(width: 124)
-                VStack(spacing: 10) {
-                    SaturationBrightnessField(hsb: hsb, update: apply)
-                    HueSlider(hsb: hsb, update: apply)
-                }
+        HStack(alignment: .top, spacing: 16) {
+            VStack(spacing: 2) {
+                ForEach(PaletteChannel.allCases) { swatch($0) }
+                Spacer(minLength: 0)
+                Button("Remove", role: .destructive, action: remove)
+                    .buttonStyle(PaneButtonStyle())
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: 180)
+            VStack(spacing: 10) {
+                SaturationBrightnessField(hsb: hsb, update: apply)
+                HueSlider(hsb: hsb, update: apply)
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
         // The control center re-tints itself over 0.9s whenever the scheme changes, which
         // is right for picking a preset and wrong for a drag: the knob has to sit under
         // the cursor, not ease toward it.
         .transaction { $0.animation = nil }
-    }
-
-    private var hex: some View {
-        Text(colors[keyPath: channel.keyPath].hexString)
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
-            .foregroundStyle(.white.opacity(0.66))
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(.white.opacity(0.05)))
-            .overlay(Capsule().strokeBorder(.white.opacity(0.10), lineWidth: 1))
     }
 
     private func swatch(_ item: PaletteChannel) -> some View {
@@ -155,22 +144,21 @@ struct PaletteEditor: View {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(colors[keyPath: item.keyPath].color)
                     .frame(width: 18, height: 18)
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(.white.opacity(0.28), lineWidth: 1))
                 Text(item.title)
-                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? .white : Color.white.opacity(0.55))
+                    .fontWeight(isSelected ? .semibold : .regular)
                 Spacer(minLength: 0)
+                Text(colors[keyPath: item.keyPath].hexString)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(.white.opacity(isSelected ? 0.10 : 0.03)))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(.white.opacity(isSelected ? 0.24 : 0.08), lineWidth: 1))
+            .padding(.horizontal, 8)
+            .frame(height: 32)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(.white.opacity(isSelected ? 0.12 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     /// One write path for both controls: local HSB first (so the knob tracks the cursor
@@ -178,7 +166,7 @@ struct PaletteEditor: View {
     private func apply(_ next: HSB, isFinal: Bool) {
         hsb = next
         colors[keyPath: channel.keyPath] = next.rgb
-        if isFinal { onCommit() }
+        if isFinal { commit() }
     }
 }
 
@@ -188,14 +176,17 @@ private struct SaturationBrightnessField: View {
     let update: (HSB, Bool) -> Void
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         GeometryReader { proxy in
             let size = proxy.size
             ZStack {
-                Rectangle().fill(Color(hue: hsb.hue, saturation: 1, brightness: 1))
-                LinearGradient(colors: [.white, .white.opacity(0)],
-                               startPoint: .leading, endPoint: .trailing)
-                LinearGradient(colors: [.black.opacity(0), .black],
-                               startPoint: .top, endPoint: .bottom)
+                shape.fill(Color(hue: hsb.hue, saturation: 1, brightness: 1))
+                shape.fill(LinearGradient(colors: [.white, .white.opacity(0)],
+                                          startPoint: .leading, endPoint: .trailing))
+                shape.fill(LinearGradient(colors: [.black.opacity(0), .black],
+                                          startPoint: .top, endPoint: .bottom))
+                shape.strokeBorder(.white.opacity(0.12), lineWidth: 1)
+                // Over the edge at full strength, where a clipped one would be half gone.
                 Knob(color: hsb.color)
                     .position(x: hsb.saturation * size.width,
                               y: (1 - hsb.brightness) * size.height)
@@ -206,9 +197,6 @@ private struct SaturationBrightnessField: View {
                 .onEnded { move($0.location, in: size, isFinal: true) })
         }
         .frame(height: 140)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(.white.opacity(0.12), lineWidth: 1))
     }
 
     private func move(_ point: CGPoint, in size: CGSize, isFinal: Bool) {

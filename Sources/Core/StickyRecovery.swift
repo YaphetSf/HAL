@@ -7,6 +7,8 @@ import Foundation
 /// Two ways to stall instead of selecting: a client that throws HAL straight back out, and
 /// the circuit breaker. Both end at the next focus change, because a selection only has a
 /// chance in a client that has not already refused one.
+///
+/// While the screen is locked nothing counts: its password field brings a layout of its own.
 struct StickyRecovery {
     enum Response: Equatable {
         /// Select HAL now, or as soon as secure input ends.
@@ -20,13 +22,40 @@ struct StickyRecovery {
     static let burstWindow: TimeInterval = 5
     static let cooldown: TimeInterval = 30
 
+    /// The layout macOS drops to when it pushes HAL out. nil while the user is on another
+    /// source by choice, which HAL leaves alone. The caller keeps it across launches.
+    private(set) var fallback: String?
+    private(set) var isScreenLocked = false
     private(set) var isAwaitingFocusChange = false
     private(set) var rejectingClient: String?
     private(set) var suppressedUntil: TimeInterval = 0
     private var halCurrentSince: TimeInterval?
     private var recentSelections: [TimeInterval] = []
 
-    mutating func halBecameCurrent(at now: TimeInterval) {
+    init(fallback: String? = nil) {
+        self.fallback = fallback
+    }
+
+    /// Whether being on `source` means the system took the keyboard from HAL.
+    func isPushedOut(on source: String?) -> Bool {
+        !isScreenLocked && source != nil && source == fallback
+    }
+
+    mutating func userChoseAnotherSource() {
+        fallback = nil
+    }
+
+    mutating func screenLocked() {
+        isScreenLocked = true
+    }
+
+    /// The lock screen, not a client, pushed HAL out, so this starts from a clean slate.
+    mutating func screenUnlocked() {
+        self = StickyRecovery(fallback: fallback)
+    }
+
+    mutating func halBecameCurrent(at now: TimeInterval, fallback: String?) {
+        self.fallback = fallback
         halCurrentSince = now
         isAwaitingFocusChange = false
         rejectingClient = nil
@@ -73,11 +102,6 @@ struct StickyRecovery {
     mutating func giveUp(at now: TimeInterval, rejectedBy client: String?) {
         suppressedUntil = now + Self.cooldown
         awaitFocusChange(rejectedBy: client)
-    }
-
-    /// The lock screen, not a client, pushed HAL out, so unlock starts from a clean slate.
-    mutating func reset() {
-        self = StickyRecovery()
     }
 
     private mutating func awaitFocusChange(rejectedBy client: String?) {

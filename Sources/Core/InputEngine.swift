@@ -1,27 +1,46 @@
 /// Everything Core knows about an input engine. The only implementation is RimeEngine;
 /// the protocol exists so Core never sees librime (PLAN.md §7.1).
+///
+/// Candidate indexes count through the engine's whole list: pages belong to `InputSession`
+/// (D32).
 protocol InputEngine {
     /// Feeds one key press to the engine.
     /// - Parameters:
     ///   - keysym: X11 keysym, which for printable ASCII is the character's own code point.
     ///   - modifiers: librime modifier mask.
-    /// - Returns: nil when the engine did not consume the key, so the host app should get it.
-    func process(keysym: Int32, modifiers: Int32) -> EngineState?
+    /// - Returns: nil when the engine had no use for the key.
+    func process(keysym: Int32, modifiers: Int32) -> EngineUpdate?
 
-    /// Commits the candidate at the given index of the current page. Used when a
-    /// `CandidateProcessor` reordered the page and a selection key must land on the
-    /// candidate the user saw, not the engine's own order (M8).
-    func selectCandidate(onPageIndex index: Int) -> EngineState?
+    /// The engine's own candidates from `index` on; fewer than `count` only at the end.
+    func candidates(from index: Int, count: Int) -> [Candidate]
 
-    /// Makes the engine forget the candidate at the given index of the current page as a
-    /// learned word, so it falls back to its dictionary rank (D29).
-    func deleteCandidate(onPageIndex index: Int) -> EngineState?
+    /// Makes `index` the candidate the engine itself would commit.
+    func highlight(_ index: Int) -> EngineUpdate
 
-    /// Drops any composition in progress without committing it.
-    func clear()
+    /// Picks the candidate at `index`.
+    func select(_ index: Int) -> EngineUpdate
 
-    /// Switches between Chinese and English. English is the engine passing every printable
-    /// key straight back to the host app. Write-only on purpose: the front end owns the mode
-    /// and tells the engine, so there is one answer to which mode HAL is in (D11).
-    func setAsciiMode(_ enabled: Bool)
+    /// Commits `word`, which the engine does not offer, in place of the current `input`.
+    func commit(_ word: String) -> EngineUpdate
+
+    /// Drops what the engine learned about `word` from being typed as `input` (D29).
+    func forget(_ word: String, input: String)
+}
+
+/// Where the engine stands after a key. The candidates are fetched separately, only as far
+/// as anyone looks.
+struct EngineUpdate: Equatable {
+    /// nil when nothing is being composed.
+    var composition: Composition?
+    /// The letters the candidates stand for: everything typed, or what is left of it once
+    /// part has been picked.
+    var input = ""
+    /// The candidate the engine itself would commit.
+    var highlightedIndex = 0
+    /// Whether that candidate uses up all of `input`.
+    var coversInput = false
+    /// Non-nil when this key produced text the client must insert.
+    var commitText: String?
+
+    static let idle = EngineUpdate()
 }

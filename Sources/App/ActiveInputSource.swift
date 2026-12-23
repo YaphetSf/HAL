@@ -17,21 +17,11 @@ enum ActiveInputSource {
     private static let retryDelays: [TimeInterval] = [0, 0.15, 0.5]
     private static let secureInputPollInterval: TimeInterval = 0.25
 
-    /// Whether HAL was the active source right before the screen locked — the only case
-    /// worth trying to restore on unlock (§6.2). If the user had deliberately switched away
-    /// before locking, unlocking should not yank them back onto HAL.
-    nonisolated(unsafe) private static var wasActiveBeforeLock = false
-    nonisolated(unsafe) private static var isScreenLocked = false
+    /// Where the wish to stay on HAL survives a restart. Sticky is armed only once HAL has
+    /// been selected, so a first start on another source does not claim the keyboard.
+    private static let fallbackKey = "StickyFallbackSource"
 
-    /// Sticky becomes armed only after HAL has actually been selected. Starting HAL while
-    /// the user is already on another source therefore does not claim the keyboard.
-    nonisolated(unsafe) private static var shouldKeepHALActive = false
     nonisolated(unsafe) private static var lastSourceID: String?
-
-    /// Captured whenever HAL is current. It cannot be read after the switch: selecting any
-    /// ASCII-capable layout makes it the most recently used one, so the answer would always
-    /// equal the new source and could not tell the system's fallback from a deliberate pick.
-    nonisolated(unsafe) private static var fallbackSourceID: String?
 
     /// The client IMK last activated HAL in. Menu bar popups such as Control Center take key
     /// focus without becoming the frontmost app, so this is the only way to name them.
@@ -52,14 +42,8 @@ enum ActiveInputSource {
     /// blocks run on `.main` too, so all may hop into the MainActor with `assumeIsolated`.
     static func start() {
         MainActor.assumeIsolated {
-            let sourceID = selectedSourceID()
-            lastSourceID = sourceID
-            shouldKeepHALActive = sourceID == inputSourceID
-            if shouldKeepHALActive {
-                fallbackSourceID = currentFallbackSourceID()
-                policy.halBecameCurrent(at: now())
-            }
-            apply(sourceID: sourceID)
+            policy = StickyRecovery(fallback: UserDefaults.standard.string(forKey: fallbackKey))
+            startOver(trigger: "launch")
         }
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
@@ -83,8 +67,7 @@ enum ActiveInputSource {
             queue: .main
         ) { _ in
             MainActor.assumeIsolated {
-                isScreenLocked = true
-                wasActiveBeforeLock = isHALCurrent()
+                policy.screenLocked()
                 cancelRecovery()
             }
         }
@@ -94,14 +77,15 @@ enum ActiveInputSource {
             queue: .main
         ) { _ in
             MainActor.assumeIsolated {
-                isScreenLocked = false
-                recoverAfterUnlock()
+                policy.screenUnlocked()
+                startOver(trigger: "screen-unlock")
             }
         }
     }
 
-    static func isHALCurrent() -> Bool {
-        selectedSourceID() == inputSourceID
+    /// Takes HAL off the list in System Settings, for the uninstaller.
+    static func disable() -> OSStatus {
+        halInputSource().map(TISDisableInputSource) ?? noErr
     }
 
     /// Called from `activateServer`, which IMK runs on the main thread. While the system is
@@ -140,19 +124,17 @@ enum ActiveInputSource {
         let previousSourceID = lastSourceID
         lastSourceID = sourceID
         apply(sourceID: sourceID)
+        guard sourceID != nil, !policy.isScreenLocked else { return }
 
         switch sourceID {
         case inputSourceID:
             if isWaitingForSecureInput {
                 sourceLog.notice("sticky recovery not needed: system restored HAL after secure input app=\(frontmostAppID(), privacy: .public)")
             }
-            shouldKeepHALActive = true
-            fallbackSourceID = currentFallbackSourceID()
-            policy.halBecameCurrent(at: now())
+            halBecameCurrent()
             cancelRecovery()
 
-        case _ where isFallback(sourceID):
-            guard shouldKeepHALActive, !isScreenLocked else { return }
+        case _ where policy.isPushedOut(on: sourceID):
             let client = focusedClientID()
             switch policy.fellBack(at: now(), client: client, secureInput: IsSecureEventInputEnabled()) {
             case .recover:
@@ -164,19 +146,32 @@ enum ActiveInputSource {
             }
 
         default:
-            // Any other source is an intentional choice. Sticky HAL only owns the system's
-            // fallback layout described by D11.
-            shouldKeepHALActive = false
+            userChoseAnotherSource()
             cancelRecovery()
         }
+    }
+
+    /// Any other source is an intentional choice. Sticky HAL only owns the system's fallback
+    /// layout described by D11.
+    @MainActor
+    private static func userChoseAnotherSource() {
+        policy.userChoseAnotherSource()
+        UserDefaults.standard.removeObject(forKey: fallbackKey)
+    }
+
+    /// The fallback is read now because it cannot be read later: selecting any ASCII-capable
+    /// layout makes it the most recently used one, so the answer would always equal the new
+    /// source and could not tell the system's fallback from a deliberate pick.
+    @MainActor
+    private static func halBecameCurrent() {
+        policy.halBecameCurrent(at: now(), fallback: currentFallbackSourceID())
+        UserDefaults.standard.set(policy.fallback, forKey: fallbackKey)
     }
 
     @MainActor
     private static func focusDidMove(to clientID: String?, via trigger: String) {
         guard policy.isAwaitingFocusChange,
-              shouldKeepHALActive,
-              !isScreenLocked,
-              isFallback(selectedSourceID()),
+              policy.isPushedOut(on: selectedSourceID()),
               policy.focusMoved(to: clientID, at: now())
         else { return }
         sourceLog.notice("sticky recovery resuming: focus moved via=\(trigger, privacy: .public) client=\(clientID ?? "unknown", privacy: .public)")
@@ -192,24 +187,25 @@ enum ActiveInputSource {
         ModeState.shared.isActive = active
     }
 
+    /// Looks at where things stand after a launch or an unlock.
+    ///
     /// D11 found `TISSelectInputSource` doesn't reach an already-focused client mid-composition
     /// (a fast per-keystroke toggle needs it to work every time, so that ruled it out there).
     /// Low-frequency recovery is different: the user usually has not started typing, and
     /// the same API already worked after unlock. Failed or reverted selections stay bounded
     /// by the shared circuit breaker; the menu bar still tells the user to use ⌃Space.
     @MainActor
-    private static func recoverAfterUnlock() {
-        let shouldRestore = wasActiveBeforeLock
-        wasActiveBeforeLock = false
-
+    private static func startOver(trigger: String) {
         let sourceID = selectedSourceID()
         lastSourceID = sourceID
         apply(sourceID: sourceID)
-        guard shouldRestore, isFallback(sourceID) else { return }
-
-        shouldKeepHALActive = true
-        policy.reset()
-        scheduleRecovery(trigger: "screen-unlock", after: retryDelays[0])
+        if sourceID == inputSourceID {
+            halBecameCurrent()
+        } else if policy.isPushedOut(on: sourceID) {
+            scheduleRecovery(trigger: trigger, after: retryDelays[0])
+        } else if sourceID != nil {
+            userChoseAnotherSource()
+        }
     }
 
     @MainActor
@@ -219,7 +215,7 @@ enum ActiveInputSource {
         if recoveryTrigger == nil {
             recoveryTrigger = trigger
             recoveryAttempt = 0
-            sourceLog.notice("sticky recovery queued trigger=\(trigger, privacy: .public) fallback=\(fallbackSourceID ?? "unknown", privacy: .public) app=\(frontmostAppID(), privacy: .public)")
+            sourceLog.notice("sticky recovery queued trigger=\(trigger, privacy: .public) fallback=\(policy.fallback ?? "unknown", privacy: .public) app=\(frontmostAppID(), privacy: .public)")
         }
 
         let timer = Timer(timeInterval: delay, repeats: false) { _ in
@@ -234,14 +230,7 @@ enum ActiveInputSource {
 
     @MainActor
     private static func performRecoveryAttempt() {
-        guard let trigger = recoveryTrigger,
-              shouldKeepHALActive,
-              !isScreenLocked
-        else {
-            cancelRecovery()
-            return
-        }
-        guard isFallback(selectedSourceID()) else {
+        guard let trigger = recoveryTrigger, policy.isPushedOut(on: selectedSourceID()) else {
             syncSource(via: "poll")
             cancelRecovery()
             return
@@ -289,7 +278,7 @@ enum ActiveInputSource {
 
         if status == noErr, selectedID == inputSourceID {
             sourceLog.notice("sticky recovery selected HAL attempt=\(attempt) trigger=\(trigger, privacy: .public) app=\(appID, privacy: .public)")
-            policy.halBecameCurrent(at: now())
+            halBecameCurrent()
             cancelRecovery()
             return
         }
@@ -342,11 +331,6 @@ enum ActiveInputSource {
         else { return nil }
         let session = users.first { $0["kCGSSessionUserIDKey"] as? uid_t == getuid() }
         return (session?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value
-    }
-
-    @MainActor
-    private static func isFallback(_ sourceID: String?) -> Bool {
-        sourceID != nil && sourceID == fallbackSourceID
     }
 
     /// The client HAL was just activated in, if that was moments ago; otherwise the

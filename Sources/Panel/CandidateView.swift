@@ -1,94 +1,95 @@
-import AppKit
 import SwiftUI
 
-/// One horizontal row of candidates. Reworked per user request (PLAN.md M5, pulled
-/// forward from M6): sliding gradient highlight with spring motion + glow, entrance
-/// pop when the panel goes from hidden to visible. The colors come from a
-/// `CandidateColorScheme` (D21) — user-picked, not idle/continuous animation, to
-/// keep this cheap while composing.
+/// One horizontal row of candidates: a gradient highlight that slides on a spring and glows,
+/// in the colors of a `CandidateColorScheme` (D21). Nothing moves while it is idle, which
+/// keeps it cheap during composing.
 struct CandidateView: View {
     let candidates: [Candidate]
     let highlightedIndex: Int
     let page: EngineState.Page
-    /// True only on the show() call that takes the panel from hidden to visible;
-    /// drives the entrance pop so retyping/paging doesn't replay it every keystroke.
-    var justAppeared: Bool = false
     var scheme: CandidateColorScheme = .aurora
-    /// Hard cap on the row width (D21). When set, a candidate longer than the remaining
-    /// room is ellipsized instead of stretching the row off screen; nil keeps the old
-    /// unlimited "fit everything" behavior.
-    var maxWidth: CGFloat? = nil
+    /// Hard cap on the row width (D21): a candidate longer than the remaining room is
+    /// ellipsized instead of stretching the row off screen.
+    var maxWidth: CGFloat = UserSettings.defaultCandidateWindowMaxWidth
+    /// Counts the times the window came up after a pause; each one replays the entrance.
+    var entrance = 0
     /// The ⌘⇧⌫ that produced this page (D29). The removed word plays its exit where it
     /// stood, over a row that already has the new page's size, so the panel never resizes
     /// mid-animation.
-    var removal: CandidateRemoval? = nil
+    var removal: CandidateRemoval?
+    var onPick: (Int) -> Void = { _ in }
+    var onTurnPage: (_ forward: Bool) -> Void = { _ in }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var highlight
-    @State private var appear: CGFloat = 0
     /// Drops to 0 on a removal and springs back to 1: the slots after the gap glide into it.
     @State private var settle: CGFloat = 1
 
-    private static let horizontalInset: CGFloat = 8
-    private static let outerInset: CGFloat = 10
+    private static let inset: CGFloat = 8
 
     var body: some View {
-        let capped = maxWidth != nil
-        return CandidateRow(candidates: candidates, highlightedIndex: highlightedIndex,
-                            page: page, scheme: scheme, highlight: highlight,
-                            glideFrom: removal?.index, settle: settle)
-        .overlay(alignment: .leading) {
-            if let removal {
-                // The page as it was, laid out under the live row's proposal, so the removed
-                // chip starts exactly where it stood.
-                sizedLikeTheLiveRow(CandidateRow(candidates: removal.candidates,
-                                                 highlightedIndex: removal.index,
-                                                 page: removal.page, scheme: scheme,
-                                                 removedIndex: removal.index))
-                    .id(removal)
-                    .transition(.identity)
+        CandidateRow(candidates: candidates, highlightedIndex: highlightedIndex,
+                     page: page, scheme: scheme, highlight: highlight,
+                     glideFrom: removal?.index, settle: settle,
+                     onPick: onPick, onTurnPage: onTurnPage)
+            .overlay(alignment: .leading) {
+                if let removal, !reduceMotion {
+                    // The page as it was, laid out under the live row's proposal, so the
+                    // removed chip starts exactly where it stood.
+                    CandidateRow(candidates: removal.candidates, highlightedIndex: removal.index,
+                                 page: removal.page, scheme: scheme, removedIndex: removal.index)
+                        .frame(width: maxWidth - 2 * Self.inset, alignment: .leading)
+                        .allowsHitTesting(false)
+                        .id(removal)
+                        .transition(.identity)
+                }
             }
-        }
-        .padding(.horizontal, Self.horizontalInset)
-        .padding(.vertical, 6)
-        // The cap binds the row inside the window, not the window itself, so an overlong
-        // page ellipsizes within a whole rounded panel instead of one sliced off at the cap.
-        .frame(maxWidth: maxWidth.map { $0 - 2 * Self.outerInset }, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(.regularMaterial)
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(scheme.rowAccent.opacity(0.55), lineWidth: 1))
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .padding(Self.outerInset)
-        .shadow(color: scheme.glow.color.opacity(0.35), radius: 10, y: 2)
-        // Capped: flex up to maxWidth and let overlong candidates ellipsize. Uncapped:
-        // the old fixed natural size, everything always visible.
-        .fixedSize(horizontal: !capped, vertical: true)
-        .scaleEffect(0.85 + 0.15 * appear)
-        .opacity(appear)
-        .animation(.spring(response: 0.32, dampingFraction: 0.72), value: highlightedIndex)
-        .animation(.spring(response: 0.32, dampingFraction: 0.8), value: page.index)
-        .onChange(of: justAppeared, initial: true) { _, isFresh in
-            guard isFresh else { return }
-            appear = 0
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.68)) { appear = 1 }
-        }
-        .onChange(of: removal) { _, removal in
-            guard removal != nil else { return }
-            settle = 0
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { settle = 1 }
-        }
+            .padding(.horizontal, Self.inset)
+            .padding(.vertical, 6)
+            // The cap binds the row inside the window, not the window itself, so an overlong
+            // page ellipsizes within a whole rounded panel instead of one sliced off at the cap.
+            .frame(maxWidth: maxWidth, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .modifier(PanelSurface(scheme: scheme, entrance: entrance))
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.76), value: highlightedIndex)
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: page.index)
+            .onChange(of: removal) { _, removal in
+                guard removal != nil, !reduceMotion else { return }
+                settle = 0
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { settle = 1 }
+            }
     }
+}
 
-    /// The live row gets the cap minus every inset as its proposal, or its natural width
-    /// when uncapped; a row given the same proposal truncates and places its chips the same.
-    @ViewBuilder private func sizedLikeTheLiveRow(_ row: CandidateRow) -> some View {
-        if let maxWidth {
-            row.frame(width: max(0, maxWidth - 2 * (Self.outerInset + Self.horizontalInset)),
-                      alignment: .leading)
-        } else {
-            row.fixedSize()
-        }
+/// The glass every panel next to the caret sits on, its shadow, and the entrance.
+struct PanelSurface: ViewModifier {
+    /// The transparent border the shadow falls into.
+    static let margin: CGFloat = 18
+
+    let scheme: CandidateColorScheme
+    let entrance: Int
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appear: CGFloat = 1
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        content
+            .background {
+                shape.fill(.regularMaterial)
+                    .overlay(shape.strokeBorder(scheme.accent.opacity(0.55), lineWidth: 1))
+            }
+            .clipShape(shape)
+            .shadow(color: .black.opacity(0.26), radius: 6, y: 3)
+            .shadow(color: scheme.glow.color.opacity(0.32), radius: 9)
+            .padding(Self.margin)
+            .scaleEffect(0.88 + 0.12 * appear)
+            .opacity(appear)
+            .onChange(of: entrance, initial: true) { _, entrance in
+                guard entrance > 0, !reduceMotion else { return }
+                appear = 0
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.7)) { appear = 1 }
+            }
     }
 }
 
@@ -100,50 +101,57 @@ private struct CandidateRow: View {
     let page: EngineState.Page
     let scheme: CandidateColorScheme
     /// The live row's highlight, which slides between chips.
-    var highlight: Namespace.ID? = nil
+    var highlight: Namespace.ID?
     /// Live row after a removal: the slots from here on glide in as `settle` goes 0 → 1.
-    var glideFrom: Int? = nil
+    var glideFrom: Int?
     var settle: CGFloat = 1
     /// Ghost row: only this chip is drawn, and it plays the exit.
-    var removedIndex: Int? = nil
+    var removedIndex: Int?
+    var onPick: (Int) -> Void = { _ in }
+    var onTurnPage: (_ forward: Bool) -> Void = { _ in }
 
     var body: some View {
         let isGhost = removedIndex != nil
         HStack(spacing: 4) {
-            arrow("chevron.left", visible: page.hasPrev)
-                .opacity(isGhost ? 0 : 1)
+            if page.hasPrev { arrow("chevron.left", forward: false).opacity(isGhost ? 0 : 1) }
             ForEach(Array(candidates.enumerated()), id: \.offset) { index, candidate in
                 let gliding = glideFrom.map { index >= $0 } ?? false
                 // Descending priority: when the cap leaves the page short of room, the
                 // candidates most likely to be picked keep their text and the tail
                 // ellipsizes, instead of every candidate losing an equal slice.
-                CandidateChip(number: (index + 1) % 10, text: candidate.text,
+                CandidateChip(number: index + 1, candidate: candidate,
                               isHighlighted: index == highlightedIndex, scheme: scheme,
                               highlight: highlight, isRemoved: index == removedIndex)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onPick(index) }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(index == highlightedIndex ? [.isButton, .isSelected] : .isButton)
                     .opacity(isGhost && index != removedIndex ? 0 : 1)
                     .offset(x: gliding ? (1 - settle) * 18 : 0)
                     .opacity(gliding ? 0.3 + 0.7 * settle : 1)
                     .layoutPriority(Double(candidates.count - index))
             }
-            arrow("chevron.right", visible: page.hasNext)
-                .opacity(isGhost ? 0 : 1)
+            if page.hasNext { arrow("chevron.right", forward: true).opacity(isGhost ? 0 : 1) }
         }
     }
 
-    private func arrow(_ name: String, visible: Bool) -> some View {
+    private func arrow(_ name: String, forward: Bool) -> some View {
         Image(systemName: name)
-            .font(.system(size: 9, weight: .bold))
-            .foregroundStyle(visible ? AnyShapeStyle(scheme.rowAccent) : AnyShapeStyle(.clear))
-            .opacity(visible ? 1 : 0)
-            .frame(width: visible ? nil : 0)
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(scheme.accent)
+            .frame(width: 14, height: 22)
+            .contentShape(Rectangle())
+            .onTapGesture { onTurnPage(forward) }
+            .accessibilityLabel(forward ? "Next page" : "Previous page")
+            .accessibilityAddTraits(.isButton)
             .layoutPriority(Double(candidates.count + 1))
     }
 }
 
 /// A selection number and its candidate, on the accent when highlighted.
-private struct CandidateChip: View {
+struct CandidateChip: View {
     let number: Int
-    let text: String
+    let candidate: Candidate
     let isHighlighted: Bool
     let scheme: CandidateColorScheme
     var highlight: Namespace.ID?
@@ -153,19 +161,28 @@ private struct CandidateChip: View {
     @State private var struck = false
     @State private var gone = false
 
+    /// librime's own note on a candidate: the reading of a looked-up character, the date
+    /// behind a number.
+    private var comment: String? {
+        let text = candidate.comment?.trimmingCharacters(in: CharacterSet(charactersIn: "〔〕 "))
+        return text?.isEmpty == false ? text : nil
+    }
+
     var body: some View {
         HStack(spacing: 3) {
-            // Selection keys are 1-9 then 0, matching what librime accepts.
             Text("\(number)")
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(isHighlighted ? .white.opacity(0.85) : .secondary)
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundStyle(isHighlighted ? scheme.onAccent.opacity(0.8) : .secondary)
                 .fixedSize()
                 .layoutPriority(1)
-            Text(text)
+            Text(candidate.text)
                 .font(.system(size: 16, weight: isHighlighted ? .semibold : .regular))
-                .foregroundStyle(isHighlighted ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+                .foregroundStyle(isHighlighted ? scheme.onAccent : .primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                // However long the one before it: a number without a word is no use.
+                .frame(minWidth: 16 * CGFloat(candidate.text.unicodeScalars.prefix(2).count(where: \.isHan)),
+                       alignment: .leading)
                 .overlay(alignment: .leading) {
                     if isRemoved {
                         Capsule()
@@ -174,13 +191,20 @@ private struct CandidateChip: View {
                             .scaleEffect(x: struck ? 1 : 0, anchor: .leading)
                     }
                 }
+            if let comment {
+                Text(comment)
+                    .font(.system(size: 11))
+                    .foregroundStyle(isHighlighted ? scheme.onAccent.opacity(0.8) : .secondary)
+                    .lineLimit(1)
+                    .layoutPriority(-1)
+            }
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background {
             if isHighlighted {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(scheme.rowAccent)
+                    .fill(scheme.accent)
                     .overlay {
                         if isRemoved {
                             RoundedRectangle(cornerRadius: 6)
@@ -192,7 +216,10 @@ private struct CandidateChip: View {
                     .matchedHighlight(highlight)
             }
         }
-        .scaleEffect(isHighlighted ? (gone ? 0.9 : 1.06) : 1.0)
+        // The same few points for a word and for a whole sentence.
+        .visualEffect { [isHighlighted, gone] content, chip in
+            content.scaleEffect(gone ? 0.9 : isHighlighted ? 1 + min(0.06, 4 / max(chip.size.width, 1)) : 1)
+        }
         .offset(y: gone ? -4 : 0)
         .blur(radius: gone ? 3 : 0)
         .opacity(gone ? 0 : 1)
@@ -214,58 +241,32 @@ private extension View {
     }
 }
 
-private extension CandidateColorScheme {
-    /// The candidate row keeps its two-stop ramp rather than `accentGradient`'s metal.
-    var rowAccent: LinearGradient {
-        LinearGradient(colors: [accentStart.color, accentEnd.color],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
-    }
-}
-
 /// EN+ shows up to three completions without the Chinese chooser's selection numbers.
 struct EnglishCompletionView: View {
     let prefix: String
     let suggestions: [String]
     let highlightedIndex: Int
-    var justAppeared: Bool = false
     var scheme: CandidateColorScheme = .aurora
+    var entrance = 0
+    var onPick: (Int) -> Void = { _ in }
 
-    @State private var appear: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 4) {
             ForEach(Array(suggestions.enumerated()), id: \.element) { index, suggestion in
-                EnglishSuggestionItem(prefix: prefix,
-                                      suggestion: suggestion,
-                                      isHighlighted: index == highlightedIndex,
-                                      scheme: scheme)
+                EnglishSuggestionItem(prefix: prefix, suggestion: suggestion,
+                                      isHighlighted: index == highlightedIndex, scheme: scheme)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onPick(index) }
             }
         }
         .font(.system(size: 15, design: .rounded))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 9)
-                .fill(.regularMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9)
-                        .strokeBorder(scheme.accentStart.color.opacity(0.32), lineWidth: 1)
-                }
-        )
-        .padding(8)
-        .shadow(color: scheme.glow.color.opacity(0.18), radius: 7, y: 2)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
         .fixedSize()
-        .scaleEffect(0.94 + 0.06 * appear)
-        .opacity(appear)
-        .animation(.snappy(duration: 0.16), value: highlightedIndex)
-        .onChange(of: justAppeared, initial: true) { _, isFresh in
-            guard isFresh else {
-                appear = 1
-                return
-            }
-            appear = 0
-            withAnimation(.snappy(duration: 0.2)) { appear = 1 }
-        }
+        .modifier(PanelSurface(scheme: scheme, entrance: entrance))
+        .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: highlightedIndex)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("English suggestions: \(suggestions.joined(separator: ", ")). Press Shift+Tab to cycle, then Tab to accept.")
     }
@@ -277,35 +278,22 @@ private struct EnglishSuggestionItem: View {
     let isHighlighted: Bool
     let scheme: CandidateColorScheme
 
-    private var suffix: String {
-        let split = suggestion.index(suggestion.startIndex,
-                                     offsetBy: prefix.count,
-                                     limitedBy: suggestion.endIndex) ?? suggestion.endIndex
-        return String(suggestion[split...])
-    }
+    private var suffix: Substring { suggestion.dropFirst(prefix.count) }
 
     var body: some View {
         HStack(spacing: 0) {
             Text(prefix)
-                .foregroundStyle(isHighlighted ? .white.opacity(0.7) : .secondary)
+                .foregroundStyle(isHighlighted ? scheme.onAccent.opacity(0.7) : .secondary)
             Text(suffix)
-                .foregroundStyle(isHighlighted ? .white : .primary)
+                .foregroundStyle(isHighlighted ? scheme.onAccent : .primary)
                 .fontWeight(.semibold)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background {
             if isHighlighted {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(LinearGradient(colors: [scheme.accentStart.color,
-                                                  scheme.accentEnd.color],
-                                         startPoint: .topLeading,
-                                         endPoint: .bottomTrailing))
+                RoundedRectangle(cornerRadius: 6).fill(scheme.accent)
             }
         }
     }
-}
-
-extension RGB {
-    var color: Color { Color(red: red, green: green, blue: blue) }
 }

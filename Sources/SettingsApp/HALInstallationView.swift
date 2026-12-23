@@ -14,26 +14,21 @@ struct HALInstallationView: View {
     private let scheme = SettingsStore.load().candidateColorScheme
 
     var body: some View {
-        ZStack {
-            AmbientBackground(scheme: scheme)
-            VStack(spacing: 28) {
-                HALMark()
-                    .frame(width: 112, height: 112)
-
-                Text("HAL")
-                    .font(.system(size: 40, weight: .heavy, design: .rounded))
-                    .foregroundStyle(scheme.accentGradient)
-
-                phaseContent
-            }
-            .padding(44)
-            .frame(width: 440)
-            .frame(minHeight: 340)
-            .glassCard(corner: 24)
-            .padding(36)
+        VStack(spacing: 24) {
+            HALMark()
+                .frame(width: 112, height: 112)
+            Text("HAL")
+                .font(.system(size: 34, weight: .semibold))
+            phaseContent
         }
+        .padding(44)
+        .frame(width: 440)
+        .frame(minHeight: 340)
+        .glassPane(corner: 24)
+        .padding(36)
+        .frame(minWidth: 520, maxWidth: .infinity, minHeight: 420, maxHeight: .infinity)
+        .background(AmbientBackground(scheme: scheme))
         .tint(scheme.accentStart.color)
-        .frame(minWidth: 520, minHeight: 420)
     }
 
     @ViewBuilder
@@ -43,13 +38,11 @@ struct HALInstallationView: View {
             installButton
         case .working:
             ProgressView()
-                .controlSize(.large)
                 .accessibilityLabel("Installing HAL")
         case let .failed(message):
             VStack(spacing: 18) {
                 Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(.orange)
                     .multilineTextAlignment(.center)
                     .textSelection(.enabled)
                 installButton
@@ -61,8 +54,7 @@ struct HALInstallationView: View {
         Button(context.requirement.actionTitle) {
             beginPrimaryAction()
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.extraLarge)
+        .buttonStyle(PaneButtonStyle(accent: scheme))
         .keyboardShortcut(.defaultAction)
     }
 

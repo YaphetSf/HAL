@@ -2,7 +2,7 @@ import AppKit
 import XCTest
 
 /// D26: importing, replacing and losing the user's artwork. Every failure here has to end
-/// as "fall back to the built-in ball", never as an error the input method must handle.
+/// as "draw a ball instead", never as an error the input method must handle.
 final class SwitchAnimationArtworkTests: XCTestCase {
     private var directory: URL!
 
@@ -38,26 +38,45 @@ final class SwitchAnimationArtworkTests: XCTestCase {
             .sorted()
     }
 
-    func testInstallCopiesTheFileAndReturnsItsName() throws {
+    private func pixels(_ name: String) throws -> CGSize {
+        let url = try XCTUnwrap(SwitchAnimationArtwork.url(named: name))
+        let image = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url)))
+        return CGSize(width: image.pixelsWide, height: image.pixelsHigh)
+    }
+
+    func testADrawingIsStoredAsASmallPicture() throws {
         let source = try write(svg(), as: "cat.svg")
         let name = try SwitchAnimationArtwork.install(from: source)
 
-        XCTAssertEqual(name, "custom1.svg")
-        XCTAssertEqual(installedFiles, ["custom1.svg"])
-        XCTAssertNotNil(SwitchAnimationArtwork.image(for: .custom(name)))
+        XCTAssertEqual(name, "custom1.png")
+        XCTAssertEqual(installedFiles, ["custom1.png"])
+        XCTAssertEqual(try pixels(name), CGSize(width: 256, height: 256))
+        let corner = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: XCTUnwrap(SwitchAnimationArtwork.url(named: name)))))
+        XCTAssertEqual(corner.colorAt(x: 0, y: 0)?.alphaComponent, 0, "transparent stays transparent")
 
         // The copy is the point: deleting the original must not disturb the artwork.
         try FileManager.default.removeItem(at: source)
         XCTAssertNotNil(SwitchAnimationArtwork.image(for: .custom(name)))
     }
 
+    func testAPhotoIsScaledDownInItsOwnProportions() throws {
+        let photo = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3000, pixelsHigh: 1500,
+                                                   bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false,
+                                                   isPlanar: false, colorSpaceName: .deviceRGB,
+                                                   bytesPerRow: 0, bitsPerPixel: 0))
+        let source = directory.appendingPathComponent("photo.jpg")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try XCTUnwrap(photo.representation(using: .jpeg, properties: [:])).write(to: source)
+        XCTAssertEqual(try pixels(SwitchAnimationArtwork.install(from: source)), CGSize(width: 256, height: 128))
+    }
+
     func testEveryImportIsKeptAndNumbered() throws {
         let first = try SwitchAnimationArtwork.install(from: write(svg(), as: "first.svg"))
         let second = try SwitchAnimationArtwork.install(from: write(svg("#c33"), as: "second.SVG"))
 
-        XCTAssertEqual(first, "custom1.svg")
-        XCTAssertEqual(second, "custom2.svg", "the extension is lowercased")
-        XCTAssertEqual(SwitchAnimationArtwork.installedNames, ["custom1.svg", "custom2.svg"])
+        XCTAssertEqual(first, "custom1.png")
+        XCTAssertEqual(second, "custom2.png")
+        XCTAssertEqual(SwitchAnimationArtwork.installedNames, ["custom1.png", "custom2.png"])
     }
 
     func testRemovingOneFreesItsNumberForTheNextImport() throws {
@@ -65,7 +84,7 @@ final class SwitchAnimationArtworkTests: XCTestCase {
         let second = try SwitchAnimationArtwork.install(from: write(svg(), as: "second.svg"))
         SwitchAnimationArtwork.remove(named: second)
 
-        XCTAssertEqual(SwitchAnimationArtwork.installedNames, ["custom1.svg"])
+        XCTAssertEqual(SwitchAnimationArtwork.installedNames, ["custom1.png"])
         XCTAssertEqual(try SwitchAnimationArtwork.install(from: write(svg(), as: "third.png")),
                        "custom2.png")
     }
@@ -79,8 +98,11 @@ final class SwitchAnimationArtworkTests: XCTestCase {
     }
 
     func testAnOversizedFileIsRefusedWithoutBeingInstalled() throws {
-        let source = try write(String(repeating: "a", count: SwitchAnimationArtwork.maximumByteCount + 1),
-                               as: "huge.svg")
+        let source = directory.appendingPathComponent("huge.svg")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: source.path, contents: nil)
+        let file = try FileHandle(forWritingTo: source)
+        try file.truncate(atOffset: UInt64(SwitchAnimationArtwork.maximumByteCount + 1))
         XCTAssertThrowsError(try SwitchAnimationArtwork.install(from: source)) { error in
             XCTAssertEqual(error as? SwitchAnimationArtwork.ImportError, .tooLarge)
         }

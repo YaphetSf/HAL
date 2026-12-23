@@ -114,6 +114,28 @@ final class HALInstallerTests: XCTestCase {
         XCTAssertEqual(HALBundleVersion.read(from: context.installedInputURL)?.shortVersion, "2.0")
     }
 
+    func testAPayloadThatFailsTheCheckLeavesTheInstalledBundlesAlone() throws {
+        struct Refused: Error {}
+        let source = root.appendingPathComponent("HAL.app", isDirectory: true)
+        let inputFixture = root.appendingPathComponent("Fixture/HAL_input.app", isDirectory: true)
+        try makeApp(at: source, version: "2.0", build: "1", withPayload: true)
+        try makeApp(at: inputFixture, version: "2.0", build: "1")
+        let context = HALInstallationContext(sourceAppURL: source, homeDirectoryURL: home)
+        try makeApp(at: context.installedAppURL, version: "1.0", build: "1", withPayload: true)
+        try makeApp(at: context.installedInputURL, version: "1.0", build: "1")
+
+        XCTAssertThrowsError(try HALBundleDeployer.deploy(
+            context: context, extractor: FixtureExtractor(fixtureURL: inputFixture),
+            verify: { if $0.lastPathComponent == HALInstallationContext.inputMethodName { throw Refused() } }))
+        XCTAssertEqual(HALBundleVersion.read(from: context.installedAppURL)?.shortVersion, "1.0")
+        XCTAssertEqual(HALBundleVersion.read(from: context.installedInputURL)?.shortVersion, "1.0")
+
+        try makeApp(at: inputFixture, version: "1.9", build: "1")
+        XCTAssertThrowsError(try HALBundleDeployer.deploy(
+            context: context, extractor: FixtureExtractor(fixtureURL: inputFixture)))
+        XCTAssertEqual(HALBundleVersion.read(from: context.installedAppURL)?.shortVersion, "1.0")
+    }
+
     func testLaunchServicesDumpParserFindsUniqueBundlePaths() {
         let dump = """
         path: /Applications/HAL.app (0x123)

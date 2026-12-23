@@ -1,6 +1,6 @@
 import Foundation
 
-/// Logitech HID++ framing and battery decoding (D30). Bytes in, values out; the IOKit side
+/// Logitech HID++ framing and battery decoding (D31). Bytes in, values out; the IOKit side
 /// lives in Peripheral/.
 ///
 /// Both protocol generations reply the same way: the receiver or device echoes request bytes
@@ -11,12 +11,13 @@ enum HIDPP {
     static let longReport: UInt8 = 0x11
     static let longLength = 20
     static let receiverIndex: UInt8 = 0xFF
-    /// Any nonzero nibble works; zero marks reports the device sends on its own.
-    static let softwareID: UInt8 = 0x0A
+    /// Zero marks reports the device sends on its own; any other nibble is free to use.
+    static let softwareIDs: ClosedRange<UInt8> = 1...15
     static let deviceNameFeature: UInt16 = 0x0005
 
     struct Battery: Equatable {
-        var percent: Int
+        /// nil while charging, if the device cannot tell how far it has got.
+        var percent: Int?
         /// On external power, including full and still plugged in.
         var isCharging: Bool
     }
@@ -52,8 +53,11 @@ enum HIDPP {
 
     // MARK: Requests
 
+    /// - Parameter softwareID: comes back in the reply. A lookup that differs from the last
+    ///   one in nothing else needs a new ID, or a late reply to the first would answer the
+    ///   second.
     static func featureRequest(device: UInt8, featureIndex: UInt8, function: UInt8,
-                               params: [UInt8] = []) -> [UInt8] {
+                               params: [UInt8] = [], softwareID: UInt8) -> [UInt8] {
         var report = [UInt8](repeating: 0, count: longLength)
         report[0] = longReport
         report[1] = device
@@ -64,9 +68,9 @@ enum HIDPP {
     }
 
     /// Root feature (index 0), function 0: where `feature` sits on the device, 0 if absent.
-    static func featureIndexRequest(device: UInt8, feature: UInt16) -> [UInt8] {
+    static func featureIndexRequest(device: UInt8, feature: UInt16, softwareID: UInt8) -> [UInt8] {
         featureRequest(device: device, featureIndex: 0, function: 0,
-                       params: [UInt8(feature >> 8), UInt8(feature & 0xFF)])
+                       params: [UInt8(feature >> 8), UInt8(feature & 0xFF)], softwareID: softwareID)
     }
 
     /// Receiver register 0x02: report every paired device's link state as if it had just
@@ -94,12 +98,22 @@ enum HIDPP {
         return nil
     }
 
+    struct LinkChange: Equatable {
+        let device: UInt8
+        let isLinked: Bool
+        let kind: DeviceKind
+        /// Tells one paired device from another that later takes its slot.
+        let productID: UInt16
+    }
+
     /// The receiver's 0x41 notification: a paired device connected, or dropped its link.
-    static func linkChange(in report: [UInt8]) -> (device: UInt8, isLinked: Bool, kind: DeviceKind)? {
+    static func linkChange(in report: [UInt8]) -> LinkChange? {
         guard report.count >= 7, report[0] == shortReport, report[2] == 0x41,
               (1...6).contains(report[1])
         else { return nil }
-        return (report[1], report[4] & 0x40 == 0, DeviceKind(nibble: report[4] & 0x0F))
+        return LinkChange(device: report[1], isLinked: report[4] & 0x40 == 0,
+                          kind: DeviceKind(nibble: report[4] & 0x0F),
+                          productID: UInt16(report[6]) << 8 | UInt16(report[5]))
     }
 
     /// The payload of a report `device` sent on its own on `featureIndex`.
@@ -110,32 +124,36 @@ enum HIDPP {
         return Array(report[4...])
     }
 
-    /// Codename reply payload: [sub ID, length, ASCII…].
-    static func codename(from payload: [UInt8]) -> String? {
-        guard payload.count >= 2 else { return nil }
+    /// Codename reply payload: [slot asked for, length, ASCII…].
+    static func codename(of device: UInt8, from payload: [UInt8]) -> String? {
+        guard payload.count >= 2, payload[0] == 0x40 + device - 1 else { return nil }
         let length = Int(payload[1])
         guard length > 0, payload.count >= 2 + length else { return nil }
         return String(decoding: payload[2..<2 + length], as: UTF8.self)
     }
 
-    /// Status bytes 1–4 (recharging, almost full, full, slow recharge) all mean external
-    /// power; 0x1000 and 0x1004 share the encoding.
     static func battery(_ feature: BatteryFeature, payload: [UInt8]) -> Battery? {
         guard payload.count >= 4 else { return nil }
         switch feature {
         case .unified:
             // [state of charge %, level flags, status, external power]. A device without a
-            // percentage reports 0 and only the coarse level flags.
+            // percentage reports 0 and only the coarse level flags. Status 1 is charging,
+            // 2 slowly, 3 full; 4 is a fault.
             let percent = payload[0] > 0 ? Int(payload[0]) : approximatePercent(levelFlags: payload[1])
-            return Battery(percent: percent, isCharging: (1...4).contains(payload[2]))
+            return Battery(percent: percent, isCharging: (1...3).contains(payload[2]))
         case .status:
-            // [level %, next level %, status]; level 0 means unknown.
-            guard payload[0] > 0 else { return nil }
-            return Battery(percent: Int(payload[0]), isCharging: (1...4).contains(payload[2]))
+            // [level %, next level %, status]. Status 1 is recharging, 2 almost full, 3 full,
+            // 4 slowly; in those the level is 0, for unknown.
+            let isCharging = (1...4).contains(payload[2])
+            if payload[0] > 0 { return Battery(percent: Int(payload[0]), isCharging: isCharging) }
+            return isCharging ? Battery(percent: payload[2] == 3 ? 100 : nil, isCharging: true) : nil
         case .voltage:
-            // [millivolts, big-endian; flags]; flag bit 7 is external power.
-            let millivolts = Int(payload[0]) << 8 | Int(payload[1])
-            return Battery(percent: percent(millivolts: millivolts), isCharging: payload[2] & 0x80 != 0)
+            // [millivolts, big-endian; flags]. Bit 7 is external power, and then 1 in the low
+            // bits means full. Charging lifts the voltage, so it says nothing about the level.
+            if payload[2] & 0x80 != 0 {
+                return Battery(percent: payload[2] & 0x07 == 1 ? 100 : nil, isCharging: true)
+            }
+            return Battery(percent: percent(millivolts: Int(payload[0]) << 8 | Int(payload[1])), isCharging: false)
         }
     }
 

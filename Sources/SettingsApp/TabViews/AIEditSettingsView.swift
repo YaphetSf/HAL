@@ -1,145 +1,144 @@
 import SwiftUI
 
-/// AI-edit provider selection (D28): Apple's system model or any
-/// OpenAI-compatible model server the user runs locally or remotely.
+/// Which model edits the selection, and how Rephrase should write (D28).
 struct AIEditSettingsView: View {
-    private static let recommendedModelURL = URL(
-        string: "https://huggingface.co/mlx-community/Qwen3.5-9B-MLX-4bit"
-    )!
-
     let scheme: CandidateColorScheme
 
-    @State private var settings = SettingsStore.load().aiEdit
+    @State private var settings: AIEditSettings
+    /// The editor's own copy: the setting reads as HAL's prompt again the moment it is
+    /// empty, which would refill the editor under the user's cursor.
+    @State private var prompt: String
+    @State private var trial = Trial.none
+    @State private var trialNumber = 0
+    @FocusState private var isEditingAddress: Bool
+
+    /// What came of one short edit by the chosen model.
+    private enum Trial: Equatable {
+        case none
+        case running
+        case answered(Duration)
+        case failed(String)
+    }
+
+    private static let recommendedModel = "Qwen3.5-9B-MLX-4bit"
+
+    init(scheme: CandidateColorScheme) {
+        self.scheme = scheme
+        let settings = SettingsStore.load().aiEdit
+        _settings = State(initialValue: settings)
+        _prompt = State(initialValue: settings.rephrasePrompt)
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                providerCard
-                rephrasePromptCard
+        Page {
+            Rows {
+                Setting(name: "Model") {
+                    Choice(name: "Model", options: AIEditProvider.allCases, selection: $settings.provider,
+                           scheme: scheme, label: \.label)
+                }
                 if settings.provider == .openAICompatible {
-                    endpointCard
-                    recommendedModelCard
-                }
-            }
-            .padding(28)
-            .frame(maxWidth: 640, alignment: .leading)
-        }
-        .scrollIndicators(.never)
-    }
-
-    private var providerCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionHeader("PROVIDER")
-            Picker("Provider", selection: $settings.provider) {
-                ForEach(AIEditProvider.allCases) { provider in
-                    Text(provider.label).tag(provider)
-                }
-            }
-            .pickerStyle(.radioGroup)
-            .labelsHidden()
-            .onChange(of: settings.provider) { _, _ in persist() }
-        }
-        .padding(22)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
-    }
-
-    private var rephrasePromptCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                sectionHeader("REPHRASE PROMPT")
-                Spacer()
-                Button("Reset") {
-                    settings.rephrasePrompt = AIEditSettings.defaultRephrasePrompt
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(settings.rephrasePrompt == AIEditSettings.defaultRephrasePrompt
-                                 ? Color.secondary
-                                 : scheme.accentStart.color)
-                .disabled(settings.rephrasePrompt == AIEditSettings.defaultRephrasePrompt)
-            }
-            TextEditor(text: $settings.rephrasePrompt)
-                .font(.system(.callout, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .autocorrectionDisabled()
-                .padding(10)
-                .frame(minHeight: 220)
-                .background(RoundedRectangle(cornerRadius: 10).fill(.black.opacity(0.38)))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(.white.opacity(0.09), lineWidth: 1)
-                )
-                .accessibilityLabel("Rephrase prompt")
-        }
-        .padding(22)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
-        .onChange(of: settings.rephrasePrompt) { _, _ in persist() }
-    }
-
-    private var endpointCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionHeader("MODEL SERVER")
-            field("Chat completions URL",
-                  placeholder: "http://server-address:port/v1/chat/completions",
-                  text: $settings.endpointURL)
-            HStack {
-                Text("Timeout")
-                    .foregroundStyle(.secondary)
-                Picker("Timeout", selection: $settings.timeout) {
-                    ForEach(AIEditSettings.timeoutChoices, id: \.self) { seconds in
-                        Text("\(Int(seconds)) s").tag(seconds)
+                    Setting(name: "Address") {
+                        Field(placeholder: "localhost:8080", text: $settings.endpointURL, scheme: scheme, isCode: true)
+                            .focused($isEditingAddress)
+                            .onSubmit { trialNumber += 1 }
+                            .frame(maxWidth: 420)
+                    }
+                    Setting(name: "Timeout") {
+                        Choice(name: "Timeout", options: AIEditSettings.timeoutChoices, selection: $settings.timeout,
+                               scheme: scheme) { "\(Int($0)) s" }
+                    }
+                    Setting(name: "Recommended model") {
+                        ExternalLink(title: Self.recommendedModel,
+                                     url: "https://huggingface.co/mlx-community/\(Self.recommendedModel)", scheme: scheme)
                     }
                 }
-                .labelsHidden()
-                .frame(width: 100)
-            }
-            if !settings.endpointURL.isEmpty && !settings.isEndpointConfigured {
-                Label("The URL must be a valid http(s) address.", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-        }
-        .padding(22)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
-        .onChange(of: settings.endpointURL) { _, _ in persist() }
-        .onChange(of: settings.timeout) { _, _ in persist() }
-    }
-
-    private var recommendedModelCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader("RECOMMENDED MODEL")
-            Link(destination: Self.recommendedModelURL) {
-                HStack(spacing: 8) {
-                    Text("Qwen3.5-9B-MLX-4bit")
-                    Image(systemName: "arrow.up.right.square")
-                        .font(.caption.weight(.semibold))
+                HStack(spacing: 12) {
+                    Button("Test") { trialNumber += 1 }
+                        .buttonStyle(PaneButtonStyle())
+                        .disabled(trial == .running)
+                    outcome
+                    Spacer(minLength: 0)
                 }
-                .foregroundStyle(scheme.accentStart.color)
+                .padding(.vertical, 10)
             }
-            .buttonStyle(.plain)
+            PageSection(title: "Rephrase prompt") {
+                TextEditor(text: $prompt)
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineSpacing(3)
+                    .scrollContentBackground(.hidden)
+                    .autocorrectionDisabled()
+                    .padding(10)
+                    .frame(height: 230)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.black.opacity(0.32)))
+                    .accessibilityLabel("Rephrase prompt")
+            } accessory: {
+                if settings.customRephrasePrompt != nil {
+                    Button("Reset") { prompt = AIEditAction.rephrase.prompt.instructions }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(scheme.accentEnd.color)
+                }
+            }
         }
-        .padding(22)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
-    }
-
-    private func field(_ label: String, placeholder: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).foregroundStyle(.secondary)
-            TextField(placeholder, text: text)
-                .textFieldStyle(.roundedBorder)
+        .onChange(of: prompt) { settings.rephrasePrompt = prompt }
+        .autosave(settings, SettingsStore.saveAIEdit)
+        .onChange(of: settings.provider) { trialNumber += 1 }
+        .onChange(of: settings.endpointURL) { trial = .none }
+        .onChange(of: isEditingAddress) { _, isEditing in
+            if !isEditing, trial == .none, settings.endpoint != nil { trialNumber += 1 }
+        }
+        .task(id: trialNumber) {
+            guard trialNumber > 0 else { return }
+            trial = .running
+            let result = await Self.tryOut(settings)
+            if !Task.isCancelled { trial = result }
         }
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.tertiary)
+    @ViewBuilder private var outcome: some View {
+        switch trial {
+        case .none:
+            // What HAL made of an address that was not typed in full.
+            if settings.provider == .openAICompatible, let endpoint = settings.endpoint?.absoluteString,
+               endpoint != settings.endpointURL {
+                Text(endpoint)
+                    .fontDesign(.monospaced)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        case .running:
+            ProgressView()
+                .controlSize(.small)
+                .accessibilityLabel("Testing")
+        case .answered(let time):
+            Text("Answered in \((time / .seconds(1)).formatted(.number.precision(.fractionLength(1)))) s")
+                .foregroundStyle(.secondary)
+        case .failed(let reason):
+            Text(reason)
+                .foregroundStyle(.orange)
+                .textSelection(.enabled)
+        }
     }
 
-    private func persist() {
-        SettingsStore.saveAIEdit(settings)
+    /// One sentence through the engine the settings describe, the way the input method runs it.
+    private static func tryOut(_ settings: AIEditSettings) async -> Trial {
+        let request = AIEditRequest(.correct, text: "There is two mistake here.", settings: settings)
+        let start = ContinuousClock.now
+        return await withTaskGroup(of: Trial.self) { group in
+            group.addTask {
+                do {
+                    for try await _ in AIEditEngineFactory.active(settings: settings).edit(request) {}
+                    return .answered(ContinuousClock.now - start)
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(settings.timeout))
+                return .failed(AIEditError.noAnswer(seconds: Int(settings.timeout)).localizedDescription)
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? .none
+        }
     }
 }

@@ -18,6 +18,12 @@ final class ModeState {
     /// Set while secure event input keeps HAL out (D31).
     var secureInputHolder: SecureInputHolder?
 
+    /// The mode in words, for VoiceOver.
+    var modeName: String {
+        guard isAscii else { return "Chinese" }
+        return englishProfile == .assist ? "English with suggestions" : "English"
+    }
+
     private init() {}
 }
 
@@ -45,9 +51,10 @@ final class ModeStatusItem: NSObject {
 
         let item = NSStatusBar.system.statusItem(withLength: ModeStatusView.width)
         guard let button = item.button else { return }
-        button.toolTip = "HAL"
 
-        let hosting = NSHostingView(rootView: ModeStatusView())
+        let hosting = NSHostingView(rootView: ModeStatusView(isOnScreen: { [weak button] in
+            button?.window?.occlusionState.contains(.visible) == true
+        }))
         hosting.translatesAutoresizingMaskIntoConstraints = false
         button.addSubview(hosting)
         NSLayoutConstraint.activate([
@@ -63,6 +70,24 @@ final class ModeStatusItem: NSObject {
         button.sendAction(on: [.leftMouseDown, .rightMouseDown])
 
         self.item = item
+        // The view inside the button never reaches VoiceOver; the button's own label does.
+        Task { [weak button] in
+            for await label in Observations({ Self.accessibilityLabel }) {
+                button?.setAccessibilityLabel(label)
+            }
+        }
+    }
+
+    private static var accessibilityLabel: String {
+        let state = ModeState.shared
+        let status = if state.isActive {
+            state.modeName
+        } else if let holder = state.secureInputHolder {
+            "secure input held by \(holder.name)"
+        } else {
+            "not the current input source"
+        }
+        return "HAL, \(status)" + (PeripheralBatteryMonitor.shared.hasLowBattery ? ", low battery" : "")
     }
 
     @objc private func togglePanel(_ sender: NSStatusBarButton) {

@@ -12,16 +12,12 @@ private let keyLog = Logger(subsystem: "com.hal.inputmethod", category: "input-s
 /// again on release, and never emits an event at all, which silently swallowed 8 of 50
 /// presses back when HAL watched for the key itself.
 enum KeyMappingWriter {
-    /// Writes the table now and rewrites it whenever the control center saves a change.
+    nonisolated(unsafe) private static var written: Set<TopRowKey>?
+
+    /// Writes the table now and rewrites it whenever the control center changes it.
     static func start() {
         apply()
-        _ = DistributedNotificationCenter.default().addObserver(
-            forName: KeyMapping.changedNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
-            apply()
-        }
+        SharedChange.controlCenter.observe { apply() }
     }
 
     /// Hands every key back on the way out. A hard kill skips this, which is why apply()
@@ -33,13 +29,17 @@ enum KeyMappingWriter {
 
     private static func apply() {
         let functionKeys = SettingsStore.load().functionKeys
+        // Every save in the control center is announced; writing the table starts a process.
+        guard functionKeys != written else { return }
         let entries = KeyMapping.entries(functionKeys: functionKeys)
         let names = functionKeys.sorted().map(\.name).joined(separator: " ")
-        write(KeyMapping.hidutilProperty(entries),
-              describing: functionKeys.isEmpty ? "Caps Lock" : "Caps Lock, \(names)")
+        let isWritten = write(KeyMapping.hidutilProperty(entries),
+                              describing: functionKeys.isEmpty ? "Caps Lock" : "Caps Lock, \(names)")
+        written = isWritten ? functionKeys : nil
     }
 
-    private static func write(_ property: String, describing description: String) {
+    @discardableResult
+    private static func write(_ property: String, describing description: String) -> Bool {
         let hidutil = Process()
         hidutil.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil")
         hidutil.arguments = ["property", "--set", property]
@@ -51,13 +51,14 @@ enum KeyMappingWriter {
             hidutil.waitUntilExit()
         } catch {
             keyLog.error("could not run hidutil: \(error.localizedDescription, privacy: .public)")
-            return
+            return false
         }
 
         guard hidutil.terminationStatus == 0 else {
             keyLog.error("hidutil refused the key mapping (status \(hidutil.terminationStatus))")
-            return
+            return false
         }
         keyLog.info("key mapping: \(description, privacy: .public)")
+        return true
     }
 }
