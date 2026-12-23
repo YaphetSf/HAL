@@ -22,6 +22,13 @@ final class HIDPPTests: XCTestCase {
         XCTAssertNil(HIDPP.codename(of: 2, from: payload), "a late reply names another slot")
     }
 
+    /// LinearMouse reads the pairing record right when HAL asks for the name (2026-12-23).
+    func testAnotherRecordOfTheSameRegisterIsNotTheName() {
+        XCTAssertNil(HIDPP.reply(to: HIDPP.codenameRequest(device: 1),
+                                 in: [0x11, 0xFF, 0x83, 0xB5, 0x20, 0x07, 0x08, 0x40, 0x8E, 0x11, 0x00, 0x01,
+                                      0xB3, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
     /// Two feature lookups differ in nothing else that comes back.
     func testALateReplyDoesNotAnswerTheNextRequest() {
         let first = HIDPP.featureIndexRequest(device: 1, feature: 0x1004, softwareID: 1)

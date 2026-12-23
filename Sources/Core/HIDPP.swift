@@ -11,8 +11,9 @@ enum HIDPP {
     static let longReport: UInt8 = 0x11
     static let longLength = 20
     static let receiverIndex: UInt8 = 0xFF
-    /// Zero marks reports the device sends on its own; any other nibble is free to use.
-    static let softwareIDs: ClosedRange<UInt8> = 1...15
+    /// Every program sees every reply, and tells its own by this nibble. Zero marks reports the
+    /// device sends on its own, and LinearMouse uses 8.
+    static let softwareIDs: ClosedRange<UInt8> = 0xA...0xF
     static let deviceNameFeature: UInt16 = 0x0005
 
     struct Battery: Equatable {
@@ -90,6 +91,8 @@ enum HIDPP {
               report[1] == request[1]
         else { return nil }
         if report[2] == request[2] && report[3] == request[3] {
+            // A long register holds several records, and LinearMouse reads the others.
+            if request[2] == 0x83, report[4] != request[4] { return nil }
             return .payload(Array(report[4...]))
         }
         if report[2] == 0x8F || report[2] == 0xFF, report[3] == request[2], report[4] == request[3] {

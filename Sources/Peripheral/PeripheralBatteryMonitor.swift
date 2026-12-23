@@ -23,7 +23,8 @@ final class PeripheralBatteryMonitor {
         let name: String
         let kind: HIDPP.DeviceKind
         let battery: HIDPP.Battery
-        /// False while it is asleep, switched off or in use elsewhere: the level is its last.
+        /// False while it is asleep, switched off or in use elsewhere. The level is then its
+        /// last, which is kept until the receiver is unplugged.
         let isLinked: Bool
 
         var isLow: Bool {
@@ -35,8 +36,6 @@ final class PeripheralBatteryMonitor {
     static let shared = PeripheralBatteryMonitor()
     nonisolated static let lowPercent = 15
     private static let refreshInterval: TimeInterval = 30 * 60
-    /// Not heard from for this long, a device is no longer here.
-    private static let memory: TimeInterval = 24 * 60 * 60
 
     private(set) var devices: [Device] = []
 
@@ -84,7 +83,6 @@ final class PeripheralBatteryMonitor {
 
     /// Asks every device within reach for its level. Answers arrive one by one.
     func refresh() {
-        publish()
         receivers.forEach { $0.reportPairedDevices() }
     }
 
@@ -184,17 +182,16 @@ final class PeripheralBatteryMonitor {
             log.info("Battery device=\(slot) level=\(battery.percent ?? -1) charging=\(battery.isCharging)")
         }
         receiver.paired[slot]?.battery = battery
-        receiver.paired[slot]?.lastRead = .now
         publish()
     }
 
     private func publish() {
         let current = receivers.flatMap { receiver in
-            receiver.paired.compactMap { slot, paired -> Device? in
-                guard let battery = paired.battery, paired.lastRead.timeIntervalSinceNow > -Self.memory
-                else { return nil }
-                return Device(id: .init(receiver: receiver.key, slot: slot), name: paired.name ?? "Device \(slot)",
-                              kind: paired.kind, battery: battery, isLinked: paired.isLinked)
+            receiver.paired.compactMap { slot, paired in
+                paired.battery.map {
+                    Device(id: .init(receiver: receiver.key, slot: slot), name: paired.name ?? "Device \(slot)",
+                           kind: paired.kind, battery: $0, isLinked: paired.isLinked)
+                }
             }
         }.sorted { ($0.name, $0.id.receiver, $0.id.slot) < ($1.name, $1.id.receiver, $1.id.slot) }
         if current != devices { devices = current }
@@ -209,7 +206,6 @@ private struct Paired {
     var name: String?
     var feature: (index: UInt8, kind: HIDPP.BatteryFeature)?
     var battery: HIDPP.Battery?
-    var lastRead = Date.distantPast
     var isQuerying = false
 }
 
@@ -222,21 +218,6 @@ private final class Receiver {
         let continuation: CheckedContinuation<HIDPP.Reply?, Never>
     }
 
-    /// Keeps a request's bytes in place until IOKit is done with them.
-    private final class Write {
-        let bytes: UnsafeMutableBufferPointer<UInt8>
-        let finished: @MainActor (IOReturn) -> Void
-
-        init(_ request: [UInt8], finished: @escaping @MainActor (IOReturn) -> Void) {
-            bytes = .allocate(capacity: request.count)
-            _ = bytes.initialize(from: request)
-            self.finished = finished
-        }
-
-        deinit { bytes.deallocate() }
-    }
-
-    private static let writeTimeout: CFTimeInterval = 500  // ms
     /// A sleeping G915 TKL misses 0.5 s but answers within 3 s (D31).
     private static let replyTimeout: Duration = .seconds(3)
 
@@ -244,6 +225,7 @@ private final class Receiver {
     let key: UInt
     let productID: UInt32
     var paired: [UInt8: Paired] = [:]
+    private let writes = DispatchQueue(label: "com.hal.inputmethod.hidpp")
     private var queue: [Pending] = []
     private var inFlight: Pending?
     private var generation = 0
@@ -320,8 +302,7 @@ private final class Receiver {
         inFlight = next
         generation += 1
         let token = generation
-        let status = write(next.request) { [weak self] status in self?.writeFinished(status, token: token) }
-        guard status == kIOReturnSuccess else { return writeFinished(status, token: token) }
+        write(next.request, token: token)
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.replyTimeout)
             guard let self, self.generation == token, self.inFlight != nil else { return }
@@ -329,27 +310,22 @@ private final class Receiver {
         }
     }
 
-    /// Returns at once. The synchronous call would hold up typing for as long as the receiver
-    /// takes, up to a second.
-    private func write(_ request: [UInt8], finished: @escaping @MainActor (IOReturn) -> Void) -> IOReturn {
-        let write = Write(request, finished: finished)
-        let context = Unmanaged.passRetained(write)
-        let status = IOHIDDeviceSetReportWithCallback(
-            device, kIOHIDReportTypeOutput, CFIndex(request[0]), write.bytes.baseAddress!, request.count,
-            Self.writeTimeout, { context, status, _, _, _, _, _ in
-                guard let context else { return }
-                let write = Unmanaged<Write>.fromOpaque(context).takeRetainedValue()
-                let finished = write.finished
-                MainActor.assumeIsolated { finished(status) }
-            }, context.toOpaque())
-        // Refused outright, it never calls back.
-        if status != kIOReturnSuccess { context.release() }
-        return status
+    /// The call lasts until the receiver has taken the request, normally 2 ms, and typing must
+    /// not wait for that. IOHIDDeviceSetReportWithCallback looks made for this, but a process
+    /// that has used it hears nothing more from the receiver (2026-12-23, G915 TKL and G305).
+    private func write(_ request: [UInt8], token: Int) {
+        nonisolated(unsafe) let device = device
+        writes.async { [weak self] in
+            let status = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, CFIndex(request[0]),
+                                              request, request.count)
+            guard status != kIOReturnSuccess else { return }
+            Task { @MainActor [weak self] in self?.writeFailed(status, token: token) }
+        }
     }
 
-    /// A report that was sent is answered through `consumeReply`; one that was not never will be.
-    private func writeFinished(_ status: IOReturn, token: Int) {
-        guard status != kIOReturnSuccess, generation == token, inFlight != nil else { return }
+    /// No reply will come for this one.
+    private func writeFailed(_ status: IOReturn, token: Int) {
+        guard generation == token, inFlight != nil else { return }
         log.error("HID++ write failed pid=\(self.productID, format: .hex): \(status)")
         finish(nil)
     }
