@@ -81,17 +81,22 @@ rm -f "$PAYLOAD"
 ditto -c -k --keepParent --sequesterRsrc "$INPUT_APP" "$PAYLOAD"
 codesign --force --timestamp=none --options runtime --sign "$IDENTITY" "$CONTROL_CENTER_BUILD"
 
-# Every build product carries the same bundle ID as the installed copy, so Launch Services
-# can resolve com.hal.inputmethod.HAL to a DerivedData build and System Settings stops
-# offering HAL under Input Sources. Same hazard for the control center.
-echo "==> unregistering DerivedData copies"
+# Every build carries the same bundle ID as the installed copy, and Xcode registers what it
+# builds. Launch Services can then resolve com.hal.inputmethod.HAL to a build in some
+# DerivedData, and System Settings stops offering HAL under Input Sources. Same hazard for the
+# control center: the menu bar opened a month-old Debug one on 2026-12-23.
+echo "==> unregistering other copies"
 "$LSREGISTER" -dump 2>/dev/null \
-  | awk -v root="$ROOT/" '
+  | awk -v input="$INPUT_DEST" -v control="$CONTROL_CENTER_DEST" '
       /^path:/       { p = $0; sub(/^path:[ \t]*/, "", p); sub(/ \([0-9a-fx]+\)$/, "", p) }
-      /^identifier:/ { if ($2 ~ /^com\.hal\.inputmethod\.HAL(Settings)?$/ && index(p, root) == 1) print p; p = "" }
+      /^identifier:/ {
+        if ($2 ~ /^com\.hal\.inputmethod\.HAL(Settings)?$/ && p != "" && p != input && p != control) print p
+        p = ""
+      }
     ' \
   | sort -u \
   | while IFS= read -r stray; do
+      echo "    $stray"
       "$LSREGISTER" -u "$stray" >/dev/null 2>&1 || true
     done
 
