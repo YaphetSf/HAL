@@ -38,7 +38,8 @@ def parse_args() -> argparse.Namespace:
                         help="Chat-completions URL, e.g. http://127.0.0.1:8901/v1/chat/completions")
     parser.add_argument("--model", default=None,
                         help="Model name the server expects. Omitted from the request when unset.")
-    parser.add_argument("--label", default=None, help="Name for this endpoint in the report")
+    parser.add_argument("--label", default=None,
+                        help="Name for the model in the report. Default: --model, else the file name.")
     parser.add_argument("--cases", required=True, type=Path)
     parser.add_argument("--prompts", required=True, type=Path)
     parser.add_argument("--report", type=Path)
@@ -57,7 +58,6 @@ def main() -> int:
         model=args.model,
         timeout=args.timeout,
     )
-    label = args.label or args.model or args.endpoint
 
     requested_case = os.environ.get("HAL_REWRITE_EVAL_CASE")
     if requested_case:
@@ -138,15 +138,15 @@ def main() -> int:
               f"{statistics.mean(timings) - floor['medianMs']:.0f} ms")
 
     if args.report:
+        # No address: reports are committed, and where the server lives is its operator's business.
         write_report(args.report, {
             "suite": suite["suite"],
             "suiteVersion": suite["version"],
             "promptVersion": prompt_suite["version"],
             "promptStyle": "hal",
             "backend": "openai-compatible",
-            "endpoint": args.endpoint,
             "platform": platform.platform(),
-            "model": label,
+            "model": args.label or args.model or args.report.stem,
             "profile": "hal",
             "recordedAt": utc_timestamp(),
             "runsPerCase": runs,

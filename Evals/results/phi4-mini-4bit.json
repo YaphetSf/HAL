@@ -5,7 +5,7 @@
   "promptStyle": "hal",
   "backend": "mlx-lm 0.31.3",
   "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
-  "model": "/Users/ding/Developer/LLMs/HAL/baselines/general/Phi-4-mini-instruct-4bit",
+  "model": "general/Phi-4-mini-instruct-4bit",
   "profile": "hal",
   "recordedAt": "2026-08-29T11:47:50Z",
   "runsPerCase": 1,

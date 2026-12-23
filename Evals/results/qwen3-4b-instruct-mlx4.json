@@ -5,7 +5,7 @@
   "promptStyle": "hal",
   "backend": "mlx-lm 0.31.3",
   "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
-  "model": "/Users/ding/Developer/LLMs/HAL/baselines/general/Qwen3-4B-Instruct-2507-4bit",
+  "model": "general/Qwen3-4B-Instruct-2507-4bit",
   "profile": "hal",
   "recordedAt": "2026-08-29T11:41:41Z",
   "runsPerCase": 1,

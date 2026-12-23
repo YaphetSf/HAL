@@ -5,7 +5,7 @@
   "promptStyle": "hal",
   "backend": "mlx-lm 0.31.3",
   "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
-  "model": "/Users/ding/Developer/LLMs/HAL/baselines/general/gemma-3-text-4b-it-4bit",
+  "model": "general/gemma-3-text-4b-it-4bit",
   "profile": "hal",
   "recordedAt": "2026-08-29T11:41:18Z",
   "runsPerCase": 1,
