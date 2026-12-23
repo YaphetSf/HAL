@@ -112,7 +112,7 @@ enum HALInstallationError: LocalizedError {
     case missingPayload
     case invalidPayload
     case commandFailed(name: String, status: Int32, output: String)
-    case conflictingRegistration(bundleID: String)
+    case anotherCopy(path: String)
 
     var errorDescription: String? {
         switch self {
@@ -122,8 +122,8 @@ enum HALInstallationError: LocalizedError {
             "HAL's input method payload is invalid. Download HAL again."
         case let .commandFailed(name, status, output):
             output.isEmpty ? "\(name) failed (\(status))." : "\(name) failed (\(status)): \(output)"
-        case let .conflictingRegistration(bundleID):
-            "Another app still owns \(bundleID)."
+        case let .anotherCopy(path):
+            "There is another copy of HAL at \(path)."
         }
     }
 }
@@ -246,6 +246,16 @@ enum HALLaunchServicesParser {
         }
         return Array(Set(paths)).sorted()
     }
+
+    /// Copies other than the installed one. Launch Services also lists bundles that are gone,
+    /// such as the staging copy it saw during an install, and those are in nobody's way.
+    static func strays(in dump: String, bundleID: String, installedURL: URL) -> [String] {
+        let installedPath = installedURL.standardizedFileURL.resolvingSymlinksInPath().path
+        return registeredPaths(in: dump, bundleID: bundleID).filter {
+            let path = URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path
+            return path != installedPath && FileManager.default.fileExists(atPath: path)
+        }
+    }
 }
 
 enum HALCommand {
@@ -293,10 +303,9 @@ enum HALSystemInstaller {
         // Launch Services takes seconds to answer, so it is asked while the old HAL still types.
         try HALCommand.run(launchServices, arguments: ["-f", context.installedAppURL.path],
                            allowFailure: true)
-        try unregisterStrays(bundleID: HALInstallationContext.controlCenterBundleID,
-                             allowedURL: context.installedAppURL)
-        try unregisterStrays(bundleID: HALInstallationContext.inputMethodBundleID,
-                             allowedURL: context.installedInputURL)
+        for path in try strays(context) {
+            try HALCommand.run(launchServices, arguments: ["-u", path], allowFailure: true)
+        }
 
         // Only now that the new one is in place: any text field may start HAL again, and it
         // must not find the old one.
@@ -304,10 +313,9 @@ enum HALSystemInstaller {
         try inputMethod(context, "--register")
         try HALCommand.run("/usr/bin/open", arguments: ["-g", context.installedInputURL.path],
                            allowFailure: true)
-        try assertSoleOwner(bundleID: HALInstallationContext.controlCenterBundleID,
-                            allowedURL: context.installedAppURL)
-        try assertSoleOwner(bundleID: HALInstallationContext.inputMethodBundleID,
-                            allowedURL: context.installedInputURL)
+        if let path = try strays(context).first {
+            throw HALInstallationError.anotherCopy(path: path)
+        }
     }
 
     static func uninstall(context: HALInstallationContext) throws {
@@ -339,26 +347,12 @@ enum HALSystemInstaller {
         try HALCommand.run("/usr/bin/open", arguments: arguments)
     }
 
-    private static func unregisterStrays(bundleID: String, allowedURL: URL) throws {
+    private static func strays(_ context: HALInstallationContext) throws -> [String] {
         let dump = try HALCommand.run(launchServices, arguments: ["-dump"])
-        let allowedPath = allowedURL.standardizedFileURL.resolvingSymlinksInPath().path
-        for path in HALLaunchServicesParser.registeredPaths(in: dump, bundleID: bundleID) {
-            let normalized = URL(fileURLWithPath: path).standardizedFileURL
-                .resolvingSymlinksInPath().path
-            guard normalized != allowedPath else { continue }
-            try HALCommand.run(launchServices, arguments: ["-u", path], allowFailure: true)
-        }
-    }
-
-    private static func assertSoleOwner(bundleID: String, allowedURL: URL) throws {
-        let dump = try HALCommand.run(launchServices, arguments: ["-dump"])
-        let allowedPath = allowedURL.standardizedFileURL.resolvingSymlinksInPath().path
-        let hasConflict = HALLaunchServicesParser.registeredPaths(in: dump, bundleID: bundleID)
-            .map { URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path }
-            .contains { $0 != allowedPath }
-        if hasConflict {
-            throw HALInstallationError.conflictingRegistration(bundleID: bundleID)
-        }
+        return HALLaunchServicesParser.strays(in: dump, bundleID: HALInstallationContext.controlCenterBundleID,
+                                              installedURL: context.installedAppURL)
+            + HALLaunchServicesParser.strays(in: dump, bundleID: HALInstallationContext.inputMethodBundleID,
+                                             installedURL: context.installedInputURL)
     }
 }
 

@@ -78,23 +78,16 @@ codesign --force --timestamp=none --options runtime --sign "$IDENTITY" "$CONTROL
 # Every build product carries the same bundle ID as the installed copy, so Launch Services
 # can resolve com.hal.inputmethod.HAL to a DerivedData build and System Settings stops
 # offering HAL under Input Sources. Same hazard for the control center.
-unregister_repo_copies() {
-  for id in com.hal.inputmethod.HAL com.hal.inputmethod.HALSettings; do
-    "$LSREGISTER" -dump 2>/dev/null \
-      | awk -v want="$id" '
-          /^path:/       { p = $0; sub(/^path:[ \t]*/, "", p); sub(/ \([0-9a-fx]+\)$/, "", p) }
-          /^identifier:/ { if ($2 == want && p != "") print p; p = "" }
-        ' \
-      | sort -u \
-      | awk -v root="$ROOT/" 'index($0, root) == 1' \
-      | while IFS= read -r stray; do
-          "$LSREGISTER" -u "$stray" >/dev/null 2>&1 || true
-        done
-  done
-}
-
 echo "==> unregistering DerivedData copies"
-unregister_repo_copies
+"$LSREGISTER" -dump 2>/dev/null \
+  | awk -v root="$ROOT/" '
+      /^path:/       { p = $0; sub(/^path:[ \t]*/, "", p); sub(/ \([0-9a-fx]+\)$/, "", p) }
+      /^identifier:/ { if ($2 ~ /^com\.hal\.inputmethod\.HAL(Settings)?$/ && index(p, root) == 1) print p; p = "" }
+    ' \
+  | sort -u \
+  | while IFS= read -r stray; do
+      "$LSREGISTER" -u "$stray" >/dev/null 2>&1 || true
+    done
 
 echo "==> staging"
 stage_bundle "$INPUT_APP" "$INPUT_DEST"

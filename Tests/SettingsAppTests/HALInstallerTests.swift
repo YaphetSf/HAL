@@ -153,6 +153,23 @@ final class HALInstallerTests: XCTestCase {
         )
     }
 
+    /// 2026-12-23: Launch Services still listed the staging copy after it had been renamed.
+    func testOnlyACopyThatExistsIsInTheWay() throws {
+        let installed = home.appendingPathComponent("Applications/HAL.app", isDirectory: true)
+        let download = root.appendingPathComponent("Downloads/HAL.app", isDirectory: true)
+        try makeApp(at: installed, version: "1.0", build: "1")
+        try makeApp(at: download, version: "1.0", build: "1")
+        let dump = [installed.path, download.path, installed.path + ".installing"].map {
+            "path: \($0) (0x1)\nidentifier: \(HALInstallationContext.controlCenterBundleID)"
+        }.joined(separator: "\n")
+
+        XCTAssertEqual(
+            HALLaunchServicesParser.strays(in: dump, bundleID: HALInstallationContext.controlCenterBundleID,
+                                           installedURL: installed),
+            [download.path]
+        )
+    }
+
     private func makeApp(at url: URL, version: String, build: String,
                          withPayload: Bool = false) throws {
         let contents = url.appendingPathComponent("Contents", isDirectory: true)
