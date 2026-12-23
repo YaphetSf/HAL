@@ -19,15 +19,7 @@ __pycache__/
 # Distribution output
 /dist/
 
-# Local plans and AI agent working files
-PLAN.md
-plan.md
-AGENT.md
-agent.md
-AGENTS.md
-agents.md
-CLAUDE.md
-claude.md
+# AI agent working files
 /.agents/
 /.claude/
 /.codex/
