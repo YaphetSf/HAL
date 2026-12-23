@@ -290,10 +290,7 @@ enum HALSystemInstaller {
         try HALCommand.run("/usr/bin/xattr", arguments: [
             "-dr", "com.apple.quarantine", context.installedInputURL.path
         ], allowFailure: true)
-        // Only now that the new one is in place: any text field may start HAL again, and it
-        // must not find the old one.
-        try inputMethod(context, "--quit")
-
+        // Launch Services takes seconds to answer, so it is asked while the old HAL still types.
         try HALCommand.run(launchServices, arguments: ["-f", context.installedAppURL.path],
                            allowFailure: true)
         try unregisterStrays(bundleID: HALInstallationContext.controlCenterBundleID,
@@ -301,6 +298,9 @@ enum HALSystemInstaller {
         try unregisterStrays(bundleID: HALInstallationContext.inputMethodBundleID,
                              allowedURL: context.installedInputURL)
 
+        // Only now that the new one is in place: any text field may start HAL again, and it
+        // must not find the old one.
+        try inputMethod(context, "--quit")
         try inputMethod(context, "--register")
         try HALCommand.run("/usr/bin/open", arguments: ["-g", context.installedInputURL.path],
                            allowFailure: true)

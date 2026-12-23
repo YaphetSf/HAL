@@ -75,19 +75,6 @@ rm -f "$PAYLOAD"
 ditto -c -k --keepParent --sequesterRsrc "$INPUT_APP" "$PAYLOAD"
 codesign --force --timestamp=none --options runtime --sign "$IDENTITY" "$CONTROL_CENTER_BUILD"
 
-echo "==> staging"
-stage_bundle "$INPUT_APP" "$INPUT_DEST"
-stage_bundle "$CONTROL_CENTER_BUILD" "$CONTROL_CENTER_DEST"
-
-# The running HAL is only stopped once its successor is in place. A text field may start HAL
-# again at any moment, and then it must not find the old one.
-echo "==> installing $INPUT_DEST"
-echo "==> installing $CONTROL_CENTER_DEST"
-swap_bundle "$INPUT_DEST"
-swap_bundle "$CONTROL_CENTER_DEST"
-"$INPUT_DEST/Contents/MacOS/$APP_NAME" --quit com.hal.inputmethod.HAL com.hal.inputmethod.HALSettings
-rm -rf "$INPUT_DEST.hal-old" "$CONTROL_CENTER_DEST.hal-old"
-
 # Every build product carries the same bundle ID as the installed copy, so Launch Services
 # can resolve com.hal.inputmethod.HAL to a DerivedData build and System Settings stops
 # offering HAL under Input Sources. Same hazard for the control center.
@@ -109,13 +96,27 @@ unregister_repo_copies() {
 echo "==> unregistering DerivedData copies"
 unregister_repo_copies
 
+echo "==> staging"
+stage_bundle "$INPUT_APP" "$INPUT_DEST"
+stage_bundle "$CONTROL_CENTER_BUILD" "$CONTROL_CENTER_DEST"
+
+# The running HAL is only stopped once its successor is in place. A text field may start HAL
+# again at any moment, and then it must not find the old one.
+echo "==> installing $INPUT_DEST"
+echo "==> installing $CONTROL_CENTER_DEST"
+swap_bundle "$INPUT_DEST"
+swap_bundle "$CONTROL_CENTER_DEST"
 "$LSREGISTER" -f "$CONTROL_CENTER_DEST" >/dev/null 2>&1 || true
+
+# From here to the launch there is no HAL to type with.
+"$INPUT_DEST/Contents/MacOS/$APP_NAME" --quit com.hal.inputmethod.HAL com.hal.inputmethod.HALSettings
 
 echo "==> registering input source"
 "$INPUT_DEST/Contents/MacOS/$APP_NAME" --register
 
 echo "==> launching"
 /usr/bin/open -g "$INPUT_DEST"
+rm -rf "$INPUT_DEST.hal-old" "$CONTROL_CENTER_DEST.hal-old"
 for _ in {1..50}; do
   if pid="$(pgrep -nx "$APP_NAME")"; then
     version() { /usr/libexec/PlistBuddy -c "Print :$1" "$INPUT_DEST/Contents/Info.plist"; }
