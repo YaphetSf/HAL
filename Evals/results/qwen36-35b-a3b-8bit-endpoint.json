@@ -4,7 +4,6 @@
   "promptVersion": "hal-rewrite-capability-v2",
   "promptStyle": "hal",
   "backend": "openai-compatible",
-  "endpoint": "http://100.106.252.42:8902/v1/chat/completions",
   "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
   "model": "qwen36-35b-a3b-8bit-endpoint",
   "profile": "hal",

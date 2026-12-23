@@ -5,7 +5,7 @@
   "promptStyle": "native",
   "backend": "mlx-lm 0.31.3",
   "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
-  "model": "/Users/ding/Developer/LLMs/HAL/baselines/english/Qwen2.5-3B-GEC-v2-MLX-BF16",
+  "model": "english/Qwen2.5-3B-GEC-v2-MLX-BF16",
   "profile": "qwen25-gec",
   "recordedAt": "2026-08-29T12:19:00Z",
   "runsPerCase": 1,

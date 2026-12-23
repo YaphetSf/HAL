@@ -202,7 +202,7 @@ def classify(probe: Probe, output: str) -> tuple[str, list[str]]:
 def main() -> int:
     args = parse_args()
     prompt_suite = load_json(args.prompts)
-    label = args.label or args.model or args.endpoint
+    label = args.label or args.model or args.report.stem
 
     client = ChatClient(
         url=args.endpoint,
@@ -259,7 +259,6 @@ def main() -> int:
         "probeVersion": 1,
         "promptVersion": prompt_suite["version"],
         "backend": "openai-compatible",
-        "endpoint": args.endpoint,
         "platform": platform.platform(),
         "model": label,
         "label": label,

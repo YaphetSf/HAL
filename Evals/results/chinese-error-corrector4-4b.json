@@ -5,7 +5,7 @@
   "promptStyle": "native",
   "backend": "transformers 5.15.0",
   "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
-  "model": "/Users/ding/Developer/LLMs/HAL/baselines/chinese/ChineseErrorCorrector4-4B-BF16",
+  "model": "chinese/ChineseErrorCorrector4-4B-BF16",
   "adapter": null,
   "profile": "chinese-corrector",
   "device": "mps",

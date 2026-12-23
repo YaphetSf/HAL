@@ -10,8 +10,9 @@ Where the weights live, which runtime loads them, and how they are quantized are
 business, not HAL's. **The eval is built the same way.** `endpoint_eval.py` is the canonical
 runner: it sends the same request HAL sends, so what it measures is what the product experiences.
 
-Adding a model to the eval means adding a URL to `endpoints.json`, never a checkpoint path to
-this repository.
+Measuring a model means pointing the runner at a URL, never adding a checkpoint path to this
+repository. Keep the addresses of your own servers in `Evals/src/endpoints.json`: git ignores it,
+and a report carries the model's name, not its address.
 
 ```bash
 # Against a server on this machine, or any machine you can reach.

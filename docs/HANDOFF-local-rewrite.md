@@ -1,6 +1,6 @@
 # HAL Local Rewrite — Agent Handoff
 
-Updated: 2026-08-30 (Europe/London); suite v6 (curly-apostrophe fix, replay-verified), fifteen checkpoints measured, every alternative to Qwen3.5-9B-MLX-4bit closed with evidence; rewrite prototype shipped with two providers (Apple Intelligence + user-owned OpenAI-compatible server), with a user-editable Rephrase prompt
+Updated: 2026-08-30; suite v6 (curly-apostrophe fix, replay-verified), fifteen checkpoints measured, every alternative to Qwen3.5-9B-MLX-4bit closed with evidence; rewrite prototype shipped with two providers (Apple Intelligence + user-owned OpenAI-compatible server), with a user-editable Rephrase prompt
 
 ## Objective
 
@@ -15,10 +15,10 @@ The current phase is **baseline evaluation**, not training yet. Only train/fine-
 
 ## Non-negotiable machine split
 
-- **M3 Ultra (`ssh m3u-ts`)**: all baseline checkpoints, datasets, Python/PyTorch dependencies, evaluation, training runs, adapters, exports, MLX conversion/quantization.
-- **M4 Pro (current host)**: the shared production MLX runtime under `/Users/ding/Developer/MLX`
+- **M3 Ultra (remote)**: all baseline checkpoints, datasets, Python/PyTorch dependencies, evaluation, training runs, adapters, exports, MLX conversion/quantization.
+- **M4 Pro (current host)**: the shared production MLX runtime under `~/Developer/MLX`
   and only the chosen deployable model at
-  `/Users/ding/Developer/LLMs/Qwen3.5-9B-MLX-4bit`.
+  `~/Developer/LLMs/Qwen3.5-9B-MLX-4bit`.
 - Do not install PyTorch/training packages or accumulate baseline checkpoints on the M4 Pro.
 - A former baseline copy was deleted after the M3 Ultra copy passed verification. Once Qwen was
   selected as the final user-operated model, it was downloaded again on the M4 Pro with aria2 and
@@ -31,8 +31,6 @@ The current phase is **baseline evaluation**, not training yet. Only train/fine-
 
 ## Project rules
 
-- Repository: `/Users/ding/Projects/HAL`
-- Read and obey `/Users/ding/.codex/RTK.md`; prefix shell commands with `rtk`.
 - No backward compatibility unless explicitly requested.
 - Prefer the best end-state design and remove obsolete approaches.
 - Preserve unrelated user changes in the dirty worktree.
@@ -48,10 +46,11 @@ Start with the documentation and scripts rather than reconstructing them from th
 - Prompt contract: `Evals/src/prompts.json` (**v2** — adds the profanity-preservation clause)
 - **Canonical runner: `Evals/src/endpoint_eval.py`** — speaks the OpenAI-compatible
   `/v1/chat/completions` HAL speaks, so it measures what the product experiences. Models are
-  external by construction; adding one means adding a URL to `endpoints.json`, never a checkpoint
-  path. Reports a transport floor (round trip plus server overhead) separately from model time.
+  external by construction; measuring one means pointing the runner at a URL, never adding a
+  checkpoint path. Reports a transport floor (round trip plus server overhead) separately from
+  model time.
 - Shared transport: `Evals/src/endpoint_client.py`
-- Endpoint registry: `Evals/src/endpoints.json`
+- Addresses of your own servers: `Evals/src/endpoints.json`, which git ignores
 - Refusal/sanitization probe: `Evals/src/refusal_probe.py` (endpoint-based; reports to
   `Evals/results/probes/`)
 - Foundation Models runner: `Evals/src/main.swift` — the only in-process runner left,
@@ -421,11 +420,11 @@ this combination.
 
 ## M3 Ultra environment
 
-Remote root: `/Users/ding/Developer/LLMs`
+Remote root: `~/Developer/LLMs`
 
 Existing remote virtual environment:
 
-- `/Users/ding/Developer/LLMs/.venv`
+- `~/Developer/LLMs/.venv`
 - Python 3.13.13
 - MLX 0.32.0
 - mlx-lm 0.31.3
@@ -437,7 +436,7 @@ Existing remote virtual environment:
 Remote layout:
 
 ```text
-/Users/ding/Developer/LLMs/HAL/
+~/Developer/LLMs/HAL/
   baselines/
     general/
     multilingual-editing/
@@ -452,19 +451,19 @@ Remote layout:
   eval/
 ```
 
-The current eval files have been copied to `/Users/ding/Developer/LLMs/HAL/eval/`. If local evaluator code changes, re-sync only the relevant files.
+The current eval files have been copied to `~/Developer/LLMs/HAL/eval/`. If local evaluator code changes, re-sync only the relevant files.
 
 ## Baseline download (complete)
 
 The downloader was copied to:
 
-`/Users/ding/Developer/LLMs/HAL/manifests/download_baselines.py`
+`~/Developer/LLMs/HAL/manifests/download_baselines.py`
 
 It is running remotely with:
 
 ```bash
-/Users/ding/Developer/LLMs/.venv/bin/python \
-  /Users/ding/Developer/LLMs/HAL/manifests/download_baselines.py \
+~/Developer/LLMs/.venv/bin/python \
+  ~/Developer/LLMs/HAL/manifests/download_baselines.py \
   --aria2 /opt/homebrew/bin/aria2c
 ```
 
@@ -490,7 +489,7 @@ cause was almost certainly SIGHUP when the launching session ended. The relaunch
 Check without mutating:
 
 ```bash
-rtk ssh m3u-ts 'ps ax -o pid,etime,%cpu,%mem,state,command | grep -E "download_baselines|aria2c" | grep -v grep; du -sh /Users/ding/Developer/LLMs/HAL/baselines/* 2>/dev/null; find /Users/ding/Developer/LLMs/HAL/baselines -name "*.aria2" -print 2>/dev/null'
+ssh <m3-ultra> 'ps ax -o pid,etime,%cpu,%mem,state,command | grep -E "download_baselines|aria2c" | grep -v grep; du -sh ~/Developer/LLMs/HAL/baselines/* 2>/dev/null; find ~/Developer/LLMs/HAL/baselines -name "*.aria2" -print 2>/dev/null'
 ```
 
 The downloader pins Hugging Face revisions, writes metadata and aria2 manifests, uses published SHA-256 values, verifies completed files, and advances sequentially through (all six are complete):

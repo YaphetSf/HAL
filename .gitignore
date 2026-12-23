@@ -13,6 +13,9 @@ DerivedData/
 __pycache__/
 *.py[cod]
 
+# Addresses of the model servers the eval talks to
+/Evals/src/endpoints.json
+
 # macOS
 .DS_Store
 

@@ -5,7 +5,7 @@
   "promptStyle": "native",
   "backend": "transformers 5.15.0",
   "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
-  "model": "/Users/ding/Developer/LLMs/HAL/baselines/english/CoEdIT-Large-770M",
+  "model": "english/CoEdIT-Large-770M",
   "adapter": null,
   "profile": "coedit",
   "device": "mps",
